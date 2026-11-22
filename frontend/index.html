@@ -2,29 +2,31 @@
 <html lang="ja">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <!-- 読み込めるスクリプトと通信先を限定し、万一の不正なスクリプト（XSS）が動かないようにする。
+         Googleログイン（FedCM含む）は accounts.google.com、APIはCloud Run、グラフ部品は版を固定したjsDelivrのファイルだけを許可する。 -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: blob: https://*.googleusercontent.com https://accounts.google.com https://*.gstatic.com; font-src 'self' data:; connect-src 'self' https://kakeibo-api-1062578791465.asia-northeast1.run.app https://accounts.google.com http://localhost:8000 http://127.0.0.1:8000; frame-src https://accounts.google.com; object-src 'none'; base-uri 'self'; form-action 'self'">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="description" content="レシートを撮るだけで品目まで記録できる、家族で使える家計簿。予算・固定費・値上がりもひと目で分かります。">
     <meta name="theme-color" content="#f4f4f1" media="(prefers-color-scheme: light)">
     <meta name="theme-color" content="#0d0d0d" media="(prefers-color-scheme: dark)">
     <meta name="color-scheme" content="light dark">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="家計簿">
     <title>家計簿</title>
-    <script>
-        // テーマは端末ごとの表示設定。描画前に反映してちらつきを防ぐ。
-        try {
-            const theme = localStorage.getItem('kakeibo.theme.v1');
-            if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-        } catch (_) { /* 保存領域が使えない環境では端末設定に従う */ }
-    </script>
-    <link rel="stylesheet" href="css/style.css?v=20261105-ux1">
-    <link rel="stylesheet" href="css/billing.css?v=20261105-ux1">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="js/config.js"></script>
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+    <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+    <link rel="stylesheet" href="css/style.css?v=20261122-1">
+    <link rel="stylesheet" href="css/billing.css?v=20261122-1">
+    <script src="js/config.js?v=20261122-1"></script>
+    <script src="js/boot.js?v=20261122-1"></script>
+    <!-- グラフ部品は描画を止めないよう後から読み込む。中身が改ざんされていれば読み込まない（integrity）。 -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" integrity="sha384-JUh163oCRItcbPme8pYnROHQMC6fNKTBWtRG3I3I0erJkzNgL7uxKlNwcrcFKeqF" crossorigin="anonymous" defer></script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-    <script>
-        if (window.KAKEIBO_GOOGLE_CLIENT_ID) document.body.classList.add('auth-pending');
-    </script>
+    <div class="sync-progress" aria-hidden="true"></div>
 
     <svg class="icon-sprite" aria-hidden="true" focusable="false">
         <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
@@ -131,11 +133,14 @@
                     <p id="page-subtitle" class="page-subtitle">今月のお金の流れ</p>
                 </div>
                 <div class="month-selector" id="month-selector">
-                    <button class="btn btn-icon" id="prev-month" type="button" aria-label="前の月">
+                    <button class="btn btn-icon" id="prev-month" type="button" aria-label="前の期間">
                         <svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg>
                     </button>
-                    <button class="month-label" id="current-month" type="button" aria-label="今月に戻る">2026年11月</button>
-                    <button class="btn btn-icon" id="next-month" type="button" aria-label="次の月">
+                    <button class="month-label" id="current-month" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="期間を選択">
+                        <span class="period-label-text" id="current-month-text">2026年11月</span>
+                        <svg class="icon period-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+                    </button>
+                    <button class="btn btn-icon" id="next-month" type="button" aria-label="次の期間">
                         <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
                     </button>
                 </div>
@@ -184,6 +189,15 @@
 
             <!-- ===== 履歴 ===== -->
             <section id="page-receipts" class="page" aria-labelledby="page-title">
+                <div class="segmented history-view-tabs" id="history-view-tabs" role="tablist" aria-label="履歴の表示切り替え">
+                    <button type="button" role="tab" class="segmented-item is-active" id="history-tab-list" data-history-view="list" aria-selected="true" aria-controls="receipts-container">
+                        <svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span>リスト</span>
+                    </button>
+                    <button type="button" role="tab" class="segmented-item" id="history-tab-images" data-history-view="images" aria-selected="false" aria-controls="receipts-container">
+                        <svg class="icon" aria-hidden="true"><use href="#i-image"/></svg><span>レシート画像</span>
+                        <span class="segmented-badge" id="history-image-count" hidden>0</span>
+                    </button>
+                </div>
                 <div class="history-summary" id="history-summary"></div>
                 <div class="toolbar">
                     <label class="search-field">
@@ -215,14 +229,14 @@
                     <div class="stat-row" id="trend-stats"></div>
                     <article class="card">
                         <header class="card-header">
-                            <h2>月ごとの支出</h2>
-                            <div class="segmented segmented-sm" role="group" aria-label="表示する期間">
-                                <button type="button" class="segmented-item is-active" data-trend-range="6" aria-pressed="true">6か月</button>
-                                <button type="button" class="segmented-item" data-trend-range="12" aria-pressed="false">12か月</button>
+                            <div>
+                                <h2 id="trend-chart-title">支出の推移</h2>
+                                <p class="card-caption" id="trend-chart-caption"></p>
                             </div>
+                            <button type="button" class="link-button" id="btn-trend-change-period">期間を変更</button>
                         </header>
                         <div class="chart-box chart-box-monthly">
-                            <canvas id="monthly-chart" role="img" aria-label="月ごとのカテゴリ別支出"></canvas>
+                            <canvas id="monthly-chart" role="img" aria-label="期間ごとのカテゴリ別支出"></canvas>
                         </div>
                         <div class="chart-legend" id="monthly-legend"></div>
                         <details class="table-view">
@@ -233,13 +247,19 @@
                     <article class="card">
                         <header class="card-header">
                             <h2>よく行くお店</h2>
-                            <span class="card-caption" id="store-caption">表示中の月</span>
+                            <span class="card-caption" id="store-caption">表示中の期間</span>
                         </header>
                         <div class="rank-list" id="store-ranking"></div>
                     </article>
                 </div>
 
                 <div class="analysis-panel" id="analysis-items" role="tabpanel" aria-labelledby="analysis-tab-items" hidden>
+                    <div class="items-scope-bar">
+                        <div class="segmented segmented-sm" id="items-scope-tabs" role="group" aria-label="品目の集計対象">
+                            <button type="button" class="segmented-item is-active" data-items-scope="all" aria-pressed="true">全期間</button>
+                            <button type="button" class="segmented-item" data-items-scope="period" aria-pressed="false" id="items-scope-period-btn">選択中の期間</button>
+                        </div>
+                    </div>
                     <div class="stat-row" id="basket-stats"></div>
                     <div class="toolbar">
                         <label class="search-field">
@@ -501,6 +521,61 @@
         </nav>
     </div>
 
+    <!-- ===== 期間選択シート ===== -->
+    <div class="sheet-overlay" id="period-sheet" hidden>
+        <div class="sheet period-sheet" role="dialog" aria-modal="true" aria-labelledby="period-sheet-title">
+            <div class="sheet-handle" aria-hidden="true"></div>
+            <div class="period-sheet-header">
+                <h2 class="sheet-title" id="period-sheet-title">表示する期間</h2>
+                <button class="btn btn-icon" id="period-sheet-close" type="button" aria-label="閉じる">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+                </button>
+            </div>
+            <div class="period-sheet-body">
+                <div class="period-section">
+                    <p class="period-section-label">集計単位</p>
+                    <div class="segmented period-unit-tabs" id="period-unit-tabs" role="group" aria-label="期間の単位">
+                        <button type="button" class="segmented-item" data-period-unit="week" aria-pressed="false">週</button>
+                        <button type="button" class="segmented-item is-active" data-period-unit="month" aria-pressed="true">月</button>
+                        <button type="button" class="segmented-item" data-period-unit="quarter" aria-pressed="false">四半期</button>
+                        <button type="button" class="segmented-item" data-period-unit="year" aria-pressed="false">年</button>
+                        <button type="button" class="segmented-item" data-period-unit="custom" aria-pressed="false">選択期間</button>
+                    </div>
+                </div>
+                <div class="period-section">
+                    <p class="period-section-label">クイック選択</p>
+                    <div class="chip-row period-presets" id="period-presets">
+                        <button type="button" class="chip" data-period-preset="this-week">今週</button>
+                        <button type="button" class="chip" data-period-preset="this-month">今月</button>
+                        <button type="button" class="chip" data-period-preset="this-quarter">今四半期</button>
+                        <button type="button" class="chip" data-period-preset="this-year">今年</button>
+                        <button type="button" class="chip" data-period-preset="last-6m">直近6か月</button>
+                        <button type="button" class="chip" data-period-preset="last-12m">直近12か月</button>
+                        <button type="button" class="chip" data-period-preset="all">全期間</button>
+                    </div>
+                </div>
+                <form class="period-custom-form" id="period-custom-form" novalidate>
+                    <p class="period-section-label">期間を指定</p>
+                    <div class="period-date-range">
+                        <label class="field">
+                            <span class="field-label">開始日</span>
+                            <input type="date" class="form-input" id="period-custom-start" required>
+                        </label>
+                        <span class="period-range-sep" aria-hidden="true">〜</span>
+                        <label class="field">
+                            <span class="field-label">終了日</span>
+                            <input type="date" class="form-input" id="period-custom-end" required>
+                        </label>
+                    </div>
+                    <p class="field-help field-help-warning" id="period-custom-error" hidden></p>
+                    <div class="period-sheet-actions">
+                        <button type="submit" class="btn btn-primary btn-block">この期間で表示</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
     <!-- ===== 記録方法の選択（スマホ） ===== -->
     <div class="sheet-overlay" id="record-sheet" hidden>
         <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="record-sheet-title">
@@ -526,7 +601,7 @@
     </div>
 
     <!-- ===== Receipt Upload & Review Modal ===== -->
-    <div class="modal-overlay" id="receipt-modal">
+    <div class="modal-overlay" id="receipt-modal" aria-hidden="true">
         <div class="modal modal-review" role="dialog" aria-modal="true" aria-labelledby="modal-title">
             <div class="modal-header">
                 <h3 id="modal-title">レシートをアップロード</h3>
@@ -623,6 +698,7 @@
                 <!-- Step 3: Review & Edit -->
                 <div class="modal-step" id="step-review">
                     <p class="review-batch-status" id="review-batch-status" hidden></p>
+                    <div class="review-alert" id="review-notices" role="status" hidden></div>
                     <div class="review-layout" id="review-layout">
                         <aside class="review-source" id="review-source" aria-label="元のレシート画像" hidden>
                             <button class="review-source-toggle" id="review-source-toggle" type="button" aria-expanded="true" aria-controls="review-source-body">
@@ -641,14 +717,16 @@
                             </div>
                         </aside>
                         <div class="review-form" id="review-form">
+                            <div class="review-alert" id="review-duplicate" role="status" hidden></div>
                             <div class="review-meta-grid">
                                 <div class="form-group">
                                     <label for="review-store">店舗名</label>
-                                    <input type="text" class="form-input" id="review-store" placeholder="店舗名">
+                                    <input type="text" class="form-input" id="review-store" placeholder="店舗名" maxlength="300" autocomplete="off">
                                 </div>
                                 <div class="form-group">
                                     <label for="review-date">日時</label>
-                                    <input type="datetime-local" class="form-input" id="review-date">
+                                    <input type="datetime-local" class="form-input" id="review-date" aria-describedby="review-date-note">
+                                    <p class="field-help field-help-warning" id="review-date-note" hidden></p>
                                 </div>
                                 <div class="form-group">
                                     <label>信頼度</label>
@@ -707,6 +785,7 @@
             <div class="modal-footer" id="modal-footer">
                 <button class="review-footer-diff" id="review-footer-diff" type="button" hidden></button>
                 <button class="btn btn-secondary" id="btn-modal-cancel" type="button">キャンセル</button>
+                <button class="btn btn-danger-outline" id="btn-modal-discard-one" type="button" hidden>この1件を破棄</button>
                 <button class="btn btn-primary upload-analyze-btn" id="btn-analyze-files" type="button" disabled>選択した画像をまとめて解析</button>
                 <button class="btn btn-primary" id="btn-modal-approve" type="button" style="display:none;">承認して登録</button>
             </div>
@@ -741,6 +820,7 @@
                 </button>
             </div>
             <form class="modal-body entry-form" id="entry-form" novalidate>
+                <div class="quick-entries" id="entry-quick-entries" hidden></div>
                 <label class="amount-field" for="entry-amount">
                     <span class="field-label">金額</span>
                     <span class="amount-input">
@@ -758,10 +838,15 @@
                     <datalist id="entry-name-suggestions"></datalist>
                 </label>
                 <div class="field-row">
-                    <label class="field">
-                        <span class="field-label">日付</span>
+                    <div class="field">
+                        <label class="field-label" for="entry-date">日付</label>
                         <input class="form-input" id="entry-date" type="date" required>
-                    </label>
+                        <div class="quick-dates" id="entry-quick-dates" role="group" aria-label="日付をすばやく選ぶ">
+                            <button type="button" class="chip chip-sm" data-quick-date="0" aria-pressed="false">今日</button>
+                            <button type="button" class="chip chip-sm" data-quick-date="-1" aria-pressed="false">昨日</button>
+                            <button type="button" class="chip chip-sm" data-quick-date="-2" aria-pressed="false">おととい</button>
+                        </div>
+                    </div>
                     <label class="field">
                         <span class="field-label">お店・支払先</span>
                         <input class="form-input" id="entry-store" maxlength="100" placeholder="任意" autocomplete="off">
@@ -804,13 +889,28 @@
         </div>
     </div>
 
+    <!-- ===== 確認ダイアログ ===== -->
+    <div class="modal-overlay confirm-overlay" id="confirm-dialog" aria-hidden="true">
+        <div class="modal modal-confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
+            <div class="modal-body confirm-body">
+                <h3 class="confirm-title" id="confirm-dialog-title">確認</h3>
+                <p class="confirm-message" id="confirm-dialog-message" hidden></p>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" id="confirm-dialog-cancel" type="button">キャンセル</button>
+                <button class="btn btn-primary" id="confirm-dialog-ok" type="button">OK</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
-    <script src="js/auth.js?v=20261105-login1"></script>
-    <script src="js/shared-data.js?v=20261105-ux1"></script>
-    <script src="js/household-settings.js?v=20261105-ux1"></script>
-    <script src="js/app.js?v=20261105-ux1"></script>
-    <script src="js/access-management.js?v=20261105-ux1"></script>
-    <script src="js/billing.js?v=20261105-ux1"></script>
+    <!-- 順番どおりに、ページを読み終えてから実行する（グラフ部品より後に動かすため defer をそろえる）。 -->
+    <script src="js/auth.js?v=20261122-1" defer></script>
+    <script src="js/shared-data.js?v=20261122-1" defer></script>
+    <script src="js/household-settings.js?v=20261122-1" defer></script>
+    <script src="js/app.js?v=20261122-1" defer></script>
+    <script src="js/access-management.js?v=20261122-1" defer></script>
+    <script src="js/billing.js?v=20261122-1" defer></script>
 </body>
 </html>

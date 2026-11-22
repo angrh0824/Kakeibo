@@ -3,7 +3,7 @@ import logging
 import time
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
 from app.auth import AuthenticatedUser, require_authorized_user
@@ -37,12 +37,18 @@ from app.services.household_settings import (
     save_household_settings,
 )
 from app.services.image_storage import (
+    ImageInputError,
     ImageStorageError,
     compress_receipt_image,
+    create_receipt_thumbnail,
     download_receipt_image,
+    get_cached_thumbnail,
+    put_cached_thumbnail,
     upload_receipt_image,
+    validate_household_image,
 )
 from app.services.shared_storage import (
+    InvalidReceiptError,
     ReceiptNotFoundError,
     SharedStorageError,
     create_receipt,
@@ -70,12 +76,15 @@ from app.services.tenant_service import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 MAX_IMAGES_PER_REQUEST = 10
+# 1枚ずつ順番に待つと10枚で1分以上かかるため、AI解析は数枚ずつ並行して進める。
+ANALYSIS_CONCURRENCY = 3
 
 
+# 利用量の記録に失敗しても、利用者の操作そのものは失敗させない。
 async def _record_activity_safely(household_id: str, **usage: int) -> None:
     try:
         await asyncio.to_thread(record_cloud_activity, household_id, **usage)
-    except BillingStorageError:
+    except Exception:
         logger.warning("Cloud利用量を記録できませんでした。", exc_info=True)
 
 
@@ -89,12 +98,76 @@ async def _record_ai_usage_safely(household_id: str, usage: dict, **details: obj
             usage,
             **details,
         )
-    except BillingStorageError:
+    except Exception:
         logger.warning("AI利用料金を記録できませんでした。", exc_info=True)
 
 
 def _elapsed_ms(started_at: float) -> int:
     return max(0, int((time.perf_counter() - started_at) * 1000))
+
+
+async def _analyze_one_image(
+    upload: UploadFile,
+    user: AuthenticatedUser,
+    categories: List[str],
+    semaphore: asyncio.Semaphore,
+) -> dict:
+    """1枚分の解析。失敗しても他の画像の結果は返せるよう、エラーは結果に含めて返す。"""
+    filename = upload.filename or "(ファイル名なし)"
+    async with semaphore:
+        usage: dict = {}
+        try:
+            image_bytes = await upload.read()
+            original_size_bytes = len(image_bytes)
+            compressed_bytes, compressed_content_type = await asyncio.to_thread(compress_receipt_image, image_bytes)
+            result = await analyze_receipt_image(
+                compressed_bytes,
+                content_type=compressed_content_type,
+                household_id=user.household_id,
+                categories=categories,
+            )
+            usage = result.get("_usage", {})
+            image_receipts = result.get("receipts", [])
+            # レシートが写っていない画像は、どの記録からも参照されないので保存しない。
+            stored_image = None
+            if image_receipts:
+                stored_image = await asyncio.to_thread(upload_receipt_image, compressed_bytes, user.household_id)
+            for receipt in image_receipts:
+                receipt["source_filename"] = filename
+                if stored_image:
+                    receipt["image_storage"] = stored_image
+            await _record_ai_usage_safely(
+                user.household_id,
+                usage,
+                stored_size_bytes=int((stored_image or {}).get("size_bytes") or 0),
+                receipts_detected=len(image_receipts),
+                success=True,
+            )
+            return {
+                "filename": upload.filename,
+                "receipts": image_receipts,
+                "image_storage": stored_image,
+                "original_size_bytes": original_size_bytes,
+                "stored_size_bytes": len(compressed_bytes),
+            }
+        except ImageInputError as exc:
+            return {"filename": upload.filename, "receipts": [], "error": str(exc), "status": 400}
+        except ImageStorageError as exc:
+            await _record_ai_usage_safely(user.household_id, usage, success=False)
+            logger.warning("レシート画像の保存に失敗しました: %s", exc)
+            return {"filename": upload.filename, "receipts": [], "error": str(exc), "status": 503}
+        except ReceiptAnalysisError as exc:
+            await _record_ai_usage_safely(user.household_id, exc.usage, success=False)
+            logger.warning("レシート画像解析を完了できませんでした: %s", exc)
+            return {"filename": upload.filename, "receipts": [], "error": str(exc), "status": 502}
+        except Exception:
+            logger.error("レシート画像解析エラー", exc_info=True)
+            return {
+                "filename": upload.filename,
+                "receipts": [],
+                "error": "レシート画像解析中に予期しないエラーが発生しました。",
+                "status": 500,
+            }
 
 
 @router.post("/receipts/analyze")
@@ -103,7 +176,10 @@ async def analyze_receipts(
     files: Optional[List[UploadFile]] = File(default=None),
     file: Optional[UploadFile] = File(default=None),
 ):
-    """画像ごとにAI解析し、選択中の家計簿領域へ画像を保存します。"""
+    """画像ごとにAI解析し、選択中の家計簿領域へ画像を保存します。
+
+    一部の画像だけ失敗した場合は、成功した画像の結果と失敗理由をまとめて返します。
+    """
     uploaded_files = list(files or [])
     if file is not None and hasattr(file, "filename") and hasattr(file, "read"):
         uploaded_files.append(file)
@@ -120,70 +196,32 @@ async def analyze_receipts(
         raise HTTPException(status_code=400, detail=f"画像ファイルのみアップロードできます: {', '.join(invalid_files)}")
 
     try:
-        active_usage: dict = {}
         await asyncio.to_thread(assert_analysis_allowed, user.household_id, len(uploaded_files))
-        categories = await asyncio.to_thread(category_names, user.household_id)
-        images = []
-        receipts = []
-        for upload in uploaded_files:
-            image_bytes = await upload.read()
-            original_size_bytes = len(image_bytes)
-            compressed_bytes, compressed_content_type = compress_receipt_image(image_bytes)
-            result = await analyze_receipt_image(
-                compressed_bytes,
-                content_type=compressed_content_type,
-                household_id=user.household_id,
-                categories=categories,
-            )
-            active_usage = result.get("_usage", {})
-            image_receipts = result.get("receipts", [])
-            stored_image = await asyncio.to_thread(
-                upload_receipt_image, compressed_bytes, user.household_id
-            )
-            for receipt in image_receipts:
-                receipt["source_filename"] = upload.filename or "(ファイル名なし)"
-                if stored_image:
-                    receipt["image_storage"] = stored_image
-            images.append({
-                "filename": upload.filename,
-                "receipts": image_receipts,
-                "image_storage": stored_image,
-                "original_size_bytes": original_size_bytes,
-                "stored_size_bytes": len(compressed_bytes),
-            })
-            receipts.extend(image_receipts)
-            await _record_ai_usage_safely(
-                user.household_id,
-                active_usage,
-                stored_size_bytes=int((stored_image or {}).get("size_bytes") or 0),
-                receipts_detected=len(image_receipts),
-                success=True,
-            )
-            active_usage = {}
-        return {
-            "success": True,
-            "images": images,
-            "receipts": receipts,
-            "total_images": len(images),
-            "total_receipts": len(receipts),
-            "data": receipts[0] if len(receipts) == 1 else None,
-        }
-    except ImageStorageError as exc:
-        if active_usage:
-            await _record_ai_usage_safely(user.household_id, active_usage, success=False)
-        logger.warning("レシート画像の圧縮・保存に失敗しました: %s", exc)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except ReceiptAnalysisError as exc:
-        await _record_ai_usage_safely(user.household_id, exc.usage, success=False)
-        logger.warning("レシート画像解析を完了できませんでした: %s", exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except MonthlyLimitExceeded as exc:
         raise HTTPException(status_code=429, detail=f"{exc} 上限: ¥{exc.limit_jpy:,}") from exc
     except BillingStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.error("レシート画像解析エラー: %s", exc, exc_info=True)
-        raise HTTPException(status_code=500, detail="レシート画像解析中に予期しないエラーが発生しました。") from exc
+
+    categories = await asyncio.to_thread(category_names, user.household_id)
+    semaphore = asyncio.Semaphore(ANALYSIS_CONCURRENCY)
+    images = await asyncio.gather(*(
+        _analyze_one_image(upload, user, categories, semaphore) for upload in uploaded_files
+    ))
+    failures = [image for image in images if image.get("error")]
+    if len(failures) == len(images):
+        first = failures[0]
+        raise HTTPException(status_code=first["status"], detail=first["error"])
+
+    receipts = [receipt for image in images for receipt in image["receipts"]]
+    return {
+        "success": True,
+        "images": [{key: value for key, value in image.items() if key != "status"} for image in images],
+        "receipts": receipts,
+        "total_images": len(images),
+        "total_receipts": len(receipts),
+        "failed_images": len(failures),
+        "data": receipts[0] if len(receipts) == 1 else None,
+    }
 
 
 @router.get("/receipts")
@@ -204,6 +242,8 @@ async def create_shared_receipt(payload: ReceiptWrite, user: AuthenticatedUser =
         receipt = await asyncio.to_thread(create_receipt, user.household_id, payload, user)
         await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=1, firestore_writes=1)
         return {"success": True, "receipt": receipt}
+    except InvalidReceiptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SharedStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -217,6 +257,8 @@ async def update_shared_receipt(receipt_id: str, payload: ReceiptWrite, user: Au
         return {"success": True, "receipt": receipt}
     except ReceiptNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except InvalidReceiptError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SharedStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -236,7 +278,11 @@ async def delete_shared_receipt(receipt_id: str, user: AuthenticatedUser = Depen
 
 
 @router.get("/receipts/{receipt_id}/image")
-async def get_shared_receipt_image(receipt_id: str, user: AuthenticatedUser = Depends(require_authorized_user)):
+async def get_shared_receipt_image(
+    receipt_id: str,
+    thumb: bool = Query(default=False),
+    user: AuthenticatedUser = Depends(require_authorized_user),
+):
     started_at = time.perf_counter()
     try:
         receipt = await asyncio.to_thread(get_receipt, user.household_id, receipt_id)
@@ -244,12 +290,32 @@ async def get_shared_receipt_image(receipt_id: str, user: AuthenticatedUser = De
         object_name = str(image_storage.get("object_name") or "")
         if not object_name:
             raise HTTPException(status_code=404, detail="このレシートには画像がありません。")
-        image_bytes, content_type = await asyncio.to_thread(download_receipt_image, object_name)
+        validated_object = validate_household_image(object_name, user.household_id)
+        if thumb:
+            cached = get_cached_thumbnail(validated_object)
+            if cached is not None:
+                thumb_bytes, thumb_type = cached
+                await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=1)
+                return Response(
+                    content=thumb_bytes,
+                    media_type=thumb_type,
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
+            image_bytes, _ = await asyncio.to_thread(download_receipt_image, validated_object)
+            thumb_bytes, thumb_type = await asyncio.to_thread(create_receipt_thumbnail, image_bytes)
+            put_cached_thumbnail(validated_object, thumb_bytes, thumb_type)
+            await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=1, gcs_downloads=1, gcs_download_bytes=len(image_bytes))
+            return Response(
+                content=thumb_bytes,
+                media_type=thumb_type,
+                headers={"Cache-Control": "private, max-age=3600"},
+            )
+        image_bytes, content_type = await asyncio.to_thread(download_receipt_image, validated_object)
         await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=1, gcs_downloads=1, gcs_download_bytes=len(image_bytes))
         return Response(
             content=image_bytes,
             media_type=content_type,
-            headers={"Cache-Control": "private, max-age=60"},
+            headers={"Cache-Control": "private, max-age=600"},
         )
     except HTTPException:
         raise
@@ -344,13 +410,19 @@ async def create_household_invitation(payload: HouseholdInviteCreate, user: Auth
 
 @router.delete("/household/invitations/{invitation_id}")
 async def delete_household_invitation(invitation_id: str, user: AuthenticatedUser = Depends(require_authorized_user)):
-    await asyncio.to_thread(cancel_invitation, invitation_id, user)
+    try:
+        await asyncio.to_thread(cancel_invitation, invitation_id, user)
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True}
 
 
 @router.delete("/household/members/{subject}")
 async def delete_household_member(subject: str, user: AuthenticatedUser = Depends(require_authorized_user)):
-    await asyncio.to_thread(remove_household_member, subject, user)
+    try:
+        await asyncio.to_thread(remove_household_member, subject, user)
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True}
 
 

@@ -255,6 +255,19 @@ def _to_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _to_confidence(value: Any) -> float:
+    """Accept 0.93, "0.93", 93 or "93%" and return a value between 0 and 1."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(str(value).replace("%", "").strip())
+    except (TypeError, ValueError):
+        return 0.0
+    if number > 1:
+        number /= 100
+    return min(1.0, max(0.0, number))
+
+
 def _explicit_tax_total(candidate: Dict[str, Any]) -> Any:
     """Return a declared tax amount, or None when the model did not provide one."""
     for key in ("tax", "tax_total", "tax_amount"):
@@ -371,7 +384,7 @@ def normalize_receipt_batch(result: Any) -> Dict[str, List[Dict[str, Any]]]:
             "tax": _explicit_tax_total(candidate) or 0,
             "taxes": taxes,
             "tax_reconciled": tax_reconciled,
-            "confidence": float(candidate.get("confidence") or 0),
+            "confidence": _to_confidence(candidate.get("confidence")),
             "items": items,
         })
 

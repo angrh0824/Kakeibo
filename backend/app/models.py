@@ -86,7 +86,7 @@ class ReceiptWrite(BaseModel):
         try:
             datetime.fromisoformat(normalized.replace("Z", "+00:00"))
         except ValueError as exc:
-            raise ValueError("dateはISO 8601形式で指定してください。") from exc
+            raise ValueError("日付の形式が正しくありません（例: 2026-11-06T12:30）。") from exc
         return normalized
 
     @field_validator("store", "memo")

@@ -8,11 +8,14 @@
     python tools/preview_server.py frontend 5600 --empty    # 記録なしの初回画面
     python tools/preview_server.py frontend 5600 --legacy   # 設定APIがない旧サーバーの挙動
     python tools/preview_server.py frontend 5600 --auth     # ログイン画面の表示確認
+    python tools/preview_server.py frontend 5600 --slow     # 通信が遅いときの読み込み表示
+    python tools/preview_server.py frontend 5600 --partial  # 複数枚の読み取りで2枚目だけ失敗
 """
 import json
 import random
 import re
 import sys
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +27,9 @@ FRONTEND = Path(args[0] if args else "frontend").resolve()
 PORT = int(args[1]) if len(args) > 1 else 5600
 LEGACY = "--legacy" in FLAGS
 EMPTY = "--empty" in FLAGS
+SLOW = "--slow" in FLAGS
+PARTIAL = "--partial" in FLAGS
+MULTI = "--multi" in FLAGS
 
 random.seed(11)
 TODAY = date.today()
@@ -157,6 +163,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if SLOW and path in ("/api/receipts", "/api/household/settings"):
+            time.sleep(2.5)
         if path == "/api/receipts":
             return self._json(200, {"success": True, "receipts": sorted(RECEIPTS, key=lambda r: r["date"], reverse=True)})
         if path == "/api/household/settings":
@@ -185,12 +193,49 @@ class Handler(SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
         raw = self._body()
         if path == "/api/receipts/analyze":
-            sample = {"store": "マルエツ 鹿島田店", "date": datetime.now().replace(second=0, microsecond=0).isoformat(), "total": 1298, "confidence": 0.94,
-                      "items": [{"name": "卵 10個", "price": 298, "quantity": 1, "category": "食費", "line_total": 298},
-                                {"name": "牛乳 1L", "price": 248, "quantity": 2, "category": "食費", "line_total": 496},
-                                {"name": "ティッシュ 5箱", "price": 418, "quantity": 1, "category": "日用品", "line_total": 418},
-                                {"name": "バナナ", "price": 86, "quantity": 1, "category": "食費", "line_total": 86}]}
-            return self._json(200, {"success": True, "receipts": [sample], "images": [{"filename": "r.jpg", "receipts": [sample]}]})
+            # 送られてきた画像の枚数と大きさを表示する（送信前の縮小が効いているかの確認用）
+            count = max(1, raw.count(b'name="files"'))
+            sys.stderr.write(f"analyze: {count} files, {len(raw):,} bytes\n")
+            images = []
+            for index in range(count):
+                if PARTIAL and index == 1:
+                    images.append({"filename": f"r{index}.jpg", "receipts": [], "error": "AI解析サービスに接続できませんでした。"})
+                    continue
+                if MULTI and index == 0:
+                    base_img = {"provider": "gcs", "bucket": "mock", "object_name": "receipts/mock/multi-4.jpg",
+                                "sha256": "mockmulti00001", "size_bytes": 1000}
+                    now_iso = datetime.now().replace(second=0, microsecond=0).isoformat()
+                    samples = [
+                        {"store": "マルエツ 1枚目", "date": now_iso, "total": 546, "confidence": 0.95,
+                         "items": [{"name": "卵 10個", "price": 298, "quantity": 1, "category": "食費", "line_total": 298},
+                                   {"name": "牛乳 1L", "price": 248, "quantity": 1, "category": "食費", "line_total": 248}],
+                         "image_storage": base_img},
+                        {"store": "誤読取レシート 2枚目", "date": now_iso, "total": 9999, "confidence": 0.41,
+                         "items": [{"name": "謎の品目", "price": 9999, "quantity": 1, "category": "その他", "line_total": 9999}],
+                         "image_storage": base_img},
+                        {"store": "セブン-イレブン 3枚目", "date": now_iso, "total": 288, "confidence": 0.92,
+                         "items": [{"name": "おにぎり 鮭", "price": 168, "quantity": 1, "category": "食費", "line_total": 168},
+                                   {"name": "コーヒー R", "price": 120, "quantity": 1, "category": "食費", "line_total": 120}],
+                         "image_storage": base_img},
+                        {"store": "ウエルシア 4枚目", "date": now_iso, "total": 418, "confidence": 0.96,
+                         "items": [{"name": "ティッシュ 5箱", "price": 418, "quantity": 1, "category": "日用品", "line_total": 418}],
+                         "image_storage": base_img},
+                    ]
+                    images.append({"filename": f"r{index}.jpg", "receipts": samples})
+                    continue
+                sample = {"store": "マルエツ 鹿島田店", "date": datetime.now().replace(second=0, microsecond=0).isoformat(), "total": 1298, "confidence": 0.94,
+                          "items": [{"name": "卵 10個", "price": 298, "quantity": 1, "category": "食費", "line_total": 298},
+                                    {"name": "牛乳 1L", "price": 248, "quantity": 2, "category": "食費", "line_total": 496},
+                                    {"name": "ティッシュ 5箱", "price": 418, "quantity": 1, "category": "日用品", "line_total": 418},
+                                    {"name": "バナナ", "price": 86, "quantity": 1, "category": "食費", "line_total": 86}],
+                          "image_storage": {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/upload-{index}.jpg",
+                                            "sha256": f"mock{index:012d}", "size_bytes": 1000}}
+                images.append({"filename": f"r{index}.jpg", "receipts": [sample]})
+            receipts = [receipt for image in images for receipt in image["receipts"]]
+            if SLOW:
+                time.sleep(2)
+            return self._json(200, {"success": True, "receipts": receipts, "images": images,
+                                    "failed_images": sum(1 for image in images if image.get("error"))})
         if path == "/api/receipts":
             data = json.loads(raw or b"{}")
             data["id"] = uuid.uuid4().hex[:12]
@@ -285,5 +330,5 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"serving {FRONTEND} on http://localhost:{PORT} receipts={len(RECEIPTS)} legacy={LEGACY}", flush=True)
+    print(f"serving {FRONTEND} on http://localhost:{PORT} receipts={len(RECEIPTS)} legacy={LEGACY} slow={SLOW} partial={PARTIAL}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

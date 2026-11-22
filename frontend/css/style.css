@@ -214,7 +214,6 @@ img { max-width: 100%; }
     color: var(--ink-2); font-size: 14px; font-weight: 600; text-decoration: none;
     transition: background 150ms var(--ease), color 150ms var(--ease);
 }
-.sidebar .nav-item:hover { background: var(--surface-2); color: var(--ink); }
 .sidebar .nav-item.active { background: var(--accent-soft); color: var(--accent-ink); }
 .nav-request-dot {
     display: inline-grid; place-items: center; min-width: 20px; height: 20px; margin-left: auto;
@@ -252,11 +251,13 @@ img { max-width: 100%; }
     padding: 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
 }
 .month-label {
-    min-width: 108px; min-height: 36px; padding: 0 8px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    min-width: 112px; max-width: 240px; min-height: 36px; padding: 0 10px 0 12px; border-radius: 999px;
     font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums;
 }
+.period-label-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.period-chevron { width: 15px; height: 15px; flex: 0 0 auto; opacity: 0.7; }
 .month-label:not(.is-current) { color: var(--accent-ink); }
-.month-label:hover { background: var(--surface-2); }
 .month-selector .btn-icon { width: 36px; height: 36px; border-radius: 50%; }
 .sync-banner {
     display: flex; align-items: flex-start; gap: 10px;
@@ -284,13 +285,9 @@ img { max-width: 100%; }
 .btn:disabled { opacity: 0.45; }
 .btn .icon { width: 18px; height: 18px; }
 .btn-primary { background: var(--primary); color: var(--on-primary); }
-.btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
 .btn-secondary { border-color: var(--line-strong); background: var(--surface); color: var(--ink); }
-.btn-secondary:hover:not(:disabled) { background: var(--surface-2); }
 .btn-ghost { background: transparent; color: var(--ink-2); }
-.btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
 .btn-danger { border-color: transparent; background: var(--critical-soft); color: var(--critical-ink); }
-.btn-danger:hover:not(:disabled) { background: var(--critical); color: #fff; }
 .btn-danger-text { color: var(--critical-ink); }
 .btn-push { margin-right: auto; }
 .btn-sm { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 10px; }
@@ -299,12 +296,10 @@ img { max-width: 100%; }
     display: inline-grid; place-items: center; width: 40px; height: 40px; min-height: 0; padding: 0;
     border-radius: 10px; color: var(--ink-2);
 }
-.btn-icon:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
 .link-button {
     display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 4px;
     color: var(--accent-ink); font-size: 13px; font-weight: 600; border-radius: 6px;
 }
-.link-button:hover { text-decoration: underline; }
 
 /* ===== Forms ===== */
 .form-input {
@@ -322,7 +317,7 @@ img { max-width: 100%; }
     background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
 }
 input[type="number"].form-input { font-variant-numeric: tabular-nums; }
-.field { display: grid; gap: 6px; min-width: 0; border: 0; }
+.field { display: grid; align-content: start; gap: 6px; min-width: 0; border: 0; }
 .field-label { color: var(--ink-2); font-size: 13px; font-weight: 600; }
 fieldset.field > legend { margin-bottom: 6px; }
 .field-help { color: var(--ink-3); font-size: 12px; line-height: 1.6; }
@@ -369,7 +364,6 @@ fieldset.field > legend { margin-bottom: 6px; }
     flex: 0 0 auto; min-height: 36px; padding: 0 14px; border: 1px solid var(--line-strong); border-radius: 999px;
     background: var(--surface); color: var(--ink-2); font-size: 13px; font-weight: 600;
 }
-.chip:hover { color: var(--ink); }
 .chip.is-active { border-color: var(--ink); background: var(--ink); color: var(--surface); }
 
 .category-chips { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -513,7 +507,6 @@ fieldset.field > legend { margin-bottom: 6px; }
     display: grid; gap: 6px; width: 100%; padding: 10px 8px; margin: 0 -8px; width: calc(100% + 16px);
     border-radius: var(--radius-md); text-align: left;
 }
-.category-bar:hover { background: var(--surface-2); }
 .category-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .category-bar-name { display: inline-flex; align-items: center; min-width: 0; font-size: 14px; font-weight: 600; }
 .category-bar-value { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -542,7 +535,6 @@ fieldset.field > legend { margin-bottom: 6px; }
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 10px 8px; margin: 0 -8px; border-radius: var(--radius-md); text-align: left;
 }
-.price-move:hover { background: var(--surface-2); }
 .price-move-main, .price-move-side { display: grid; gap: 2px; min-width: 0; }
 .price-move-main { flex: 1 1 auto; }
 .price-move-side { flex: 0 0 auto; justify-items: end; text-align: right; }
@@ -557,9 +549,7 @@ fieldset.field > legend { margin-bottom: 6px; }
     display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 12px;
     width: 100%; padding: 10px 8px; border-radius: var(--radius-md); text-align: left;
 }
-.entry-row:hover { background: var(--surface-2); }
 .entry-row + .entry-row { box-shadow: 0 -1px 0 var(--line); }
-.entry-row:hover + .entry-row, .entry-row:hover { box-shadow: none; }
 .entry-icon {
     display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px;
     background: var(--surface-2); color: var(--ink-2);
@@ -623,7 +613,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 
 .item-list { display: grid; padding: 4px 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); }
 .item-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: calc(100% + 16px); margin: 0 -8px; padding: 12px 8px; border-radius: var(--radius-md); text-align: left; }
-.item-row:hover { background: var(--surface-2); }
 .item-row + .item-row { box-shadow: 0 -1px 0 var(--line); }
 .item-main, .item-side { display: grid; gap: 2px; min-width: 0; }
 .item-side { justify-items: end; }
@@ -794,7 +783,6 @@ fieldset.field > legend { margin-bottom: 6px; }
     display: flex; align-items: center; gap: 14px; width: 100%; min-height: 68px; padding: 12px 14px;
     border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); text-align: left;
 }
-.record-option:hover:not(:disabled) { background: var(--surface-2); }
 .record-option:disabled { opacity: 0.45; }
 .record-option-icon { display: grid; place-items: center; flex: 0 0 auto; width: 44px; height: 44px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-ink); }
 .record-option-icon .icon { width: 22px; height: 22px; }
@@ -818,6 +806,10 @@ fieldset.field > legend { margin-bottom: 6px; }
 .toast.show { opacity: 1; transform: none; }
 .toast .icon { width: 18px; height: 18px; }
 .toast-warning .icon { color: var(--warning); }
+/* PCでダイアログを開いている間は、右下のボタンに重ならないよう上の中央に出す。 */
+@media (min-width: 900px) {
+    body.has-overlay .toast-container { top: 20px; right: 0; bottom: auto; left: 0; align-items: center; }
+}
 
 /* ===== Upload & review dialog ===== */
 .step-indicator {
@@ -859,7 +851,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 .upload-selection-header strong { font-size: 14px; }
 .upload-selection-header span { color: var(--ink-3); font-size: 12px; }
 .upload-clear-btn { min-height: 32px; padding: 0 8px; color: var(--ink-2); font-size: 13px; border-radius: 8px; }
-.upload-clear-btn:hover:not(:disabled) { color: var(--critical-ink); background: var(--critical-soft); }
 .selected-file-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; max-height: 250px; overflow-y: auto; overscroll-behavior: contain; }
 .selected-file-item {
     display: grid; grid-template-columns: 48px minmax(0, 1fr) 36px; align-items: center; gap: 10px;
@@ -870,7 +861,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 .selected-file-copy strong { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .selected-file-copy span { color: var(--ink-3); font-size: 12px; }
 .selected-file-remove { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; color: var(--ink-2); font-size: 20px; line-height: 1; }
-.selected-file-remove:hover { background: var(--critical-soft); color: var(--critical-ink); }
 
 .analysis-progress { display: grid; gap: 20px; }
 .analysis-visual { text-align: center; }
@@ -926,7 +916,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 .review-items-table .col-subtotal { width: 88px; font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
 .review-items-table .col-action { width: 44px; text-align: center; }
 .review-item-delete { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: var(--ink-3); }
-.review-item-delete:hover { background: var(--critical-soft); color: var(--critical-ink); }
 
 .review-total-bar { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface-2); }
 .review-total-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 18px; }
@@ -986,7 +975,6 @@ fieldset.field > legend { margin-bottom: 6px; }
     position: relative; flex: 0 0 auto; width: 60px; height: 60px; padding: 0; overflow: hidden;
     border: 2px solid transparent; border-radius: 10px; background: var(--surface-3); opacity: 0.6;
 }
-.review-source-thumb:hover { opacity: 0.9; }
 .review-source-thumb.is-active { border-color: var(--primary); opacity: 1; }
 .review-source-thumb.is-linked:not(.is-active) { border-color: var(--good); }
 .review-source-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
@@ -998,7 +986,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 .image-lightbox-caption { min-width: 0; overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .image-lightbox-actions { display: flex; flex: 0 0 auto; gap: 6px; }
 .image-lightbox-actions .btn-icon { min-width: 44px; min-height: 44px; padding: 0 10px; border: 1px solid #44443f; color: #f0efec; font-size: 18px; }
-.image-lightbox-actions .btn-icon:hover { background: #232321; color: #fff; }
 .image-lightbox-actions .image-lightbox-reset { font-size: 13px; }
 .image-lightbox-stage { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; cursor: zoom-in; touch-action: none; user-select: none; -webkit-user-select: none; }
 .image-lightbox.is-zoomed .image-lightbox-stage { cursor: grab; }
@@ -1022,11 +1009,11 @@ fieldset.field > legend { margin-bottom: 6px; }
     min-height: 0; max-width: none;
 }
 .auth-gate.auth-visual-viewport .auth-card { max-height: calc(var(--auth-viewport-height, 100dvh) - 32px); overflow-y: auto; }
-body.auth-pending .auth-gate, body.auth-required .auth-gate { display: grid; }
-body.auth-pending .app-shell { visibility: hidden; }
+.auth-pending .auth-gate, body.auth-required .auth-gate { display: grid; }
+.auth-pending .app-shell { visibility: hidden; }
 body.auth-required .app-shell { pointer-events: none; user-select: none; filter: blur(10px); }
 body.authenticated .auth-gate { display: none; }
-body.auth-pending, body.auth-required { min-height: 100dvh; overflow: hidden; }
+.auth-pending body, body.auth-required { min-height: 100dvh; overflow: hidden; }
 .auth-card {
     position: relative; width: min(440px, 100%); min-width: 0; max-width: 440px; margin: 0; justify-self: center;
     padding: 40px 36px 32px; overflow: hidden; text-align: center;
@@ -1190,6 +1177,12 @@ body.auth-pending, body.auth-required { min-height: 100dvh; overflow: hidden; }
     .review-total-diff { flex-direction: column; align-items: flex-start; gap: 4px; }
 
     .auth-card { width: min(400px, 100%); max-height: calc(100dvh - 32px); padding: 30px 20px 24px; overflow-y: auto; border-radius: 20px; }
+
+    /* iPhoneは16px未満の入力欄を選ぶと画面を拡大してしまうため、入力文字を16pxにそろえる。 */
+    .form-input, .review-items-table input, .review-items-table select, .admin-billing-field .form-input { font-size: 16px; }
+    /* キーボードを出している間は下のタブバーを隠し、入力欄を広く使えるようにする。 */
+    body:has(.main-content :is(input, textarea):focus) .tabbar { display: none; }
+    .confirm-body { padding: 20px 18px 4px; }
 }
 
 @media (max-width: 380px) {
@@ -1207,7 +1200,6 @@ body.auth-pending, body.auth-required { min-height: 100dvh; overflow: hidden; }
     .bar-fill, .meter-fill, .dot, .legend-key, .swatch { forced-color-adjust: none; }
 }
 .review-item-delete.btn-danger { background: transparent; }
-.review-item-delete.btn-danger:hover { background: var(--critical-soft); color: var(--critical-ink); }
 .day-group-upcoming { background: transparent; border-style: dashed; }
 .day-group-upcoming .day-label { gap: 6px; }
 .day-group-upcoming .day-label .icon { width: 16px; height: 16px; }
@@ -1224,3 +1216,265 @@ body.auth-pending, body.auth-required { min-height: 100dvh; overflow: hidden; }
     border: 2px solid var(--surface-3); border-top-color: var(--primary); animation: spin 900ms linear infinite;
 }
 .auth-card.is-auto-signing-in .google-signin-button { opacity: 0.55; }
+
+/* ===== タッチ操作 ===== */
+/* ホバーの色はマウスのある端末だけに付ける。スマホではタップ後も色が残り続けるため、押している間だけ色を付ける。 */
+a, button, label, summary, select { -webkit-tap-highlight-color: transparent; }
+@media (hover: hover) {
+    .sidebar .nav-item:hover { background: var(--surface-2); color: var(--ink); }
+    .month-label:hover { background: var(--surface-2); }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-secondary:hover:not(:disabled) { background: var(--surface-2); }
+    .btn-ghost:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+    .btn-danger:hover:not(:disabled) { background: var(--critical); color: #fff; }
+    .btn-icon:hover:not(:disabled) { background: var(--surface-2); color: var(--ink); }
+    .link-button:hover { text-decoration: underline; }
+    .chip:hover { color: var(--ink); }
+    .category-bar:hover { background: var(--surface-2); }
+    .price-move:hover { background: var(--surface-2); }
+    .entry-row:hover { background: var(--surface-2); }
+    .entry-row:hover + .entry-row, .entry-row:hover { box-shadow: none; }
+    .item-row:hover { background: var(--surface-2); }
+    .record-option:hover:not(:disabled) { background: var(--surface-2); }
+    .upload-clear-btn:hover:not(:disabled) { color: var(--critical-ink); background: var(--critical-soft); }
+    .selected-file-remove:hover { background: var(--critical-soft); color: var(--critical-ink); }
+    .review-item-delete:hover { background: var(--critical-soft); color: var(--critical-ink); }
+    .review-source-thumb:hover { opacity: 0.9; }
+    .image-lightbox-actions .btn-icon:hover { background: #232321; color: #fff; }
+    .review-item-delete.btn-danger:hover { background: var(--critical-soft); color: var(--critical-ink); }
+    .btn-danger-solid:hover:not(:disabled) { background: #a92626; }
+    .scope-hint:hover { background: var(--surface-2); }
+}
+.entry-row:active, .category-bar:active, .price-move:active, .item-row:active, .scope-hint:active,
+.record-option:active:not(:disabled) { background: var(--surface-2); }
+.entry-row:active + .entry-row, .entry-row:active { box-shadow: none; }
+.btn-secondary:active:not(:disabled), .btn-icon:active:not(:disabled), .chip:active { background: var(--surface-2); }
+.btn-primary:active:not(:disabled) { background: var(--primary-hover); }
+.btn-danger-solid:active:not(:disabled) { background: #a92626; }
+.chip.is-active:active { background: var(--ink); }
+
+/* ===== 読み込み中の表示 ===== */
+.skeleton {
+    display: block; border-radius: 8px;
+    background: linear-gradient(90deg, var(--surface-2) 0%, var(--surface-3) 50%, var(--surface-2) 100%);
+    background-size: 200% 100%; animation: shimmer 1.4s ease-in-out infinite;
+}
+@keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+.skeleton-label { width: 40%; max-width: 160px; height: 14px; }
+.skeleton-value { width: 60%; max-width: 260px; height: 44px; margin: 10px 0 12px; border-radius: 10px; }
+.skeleton-line { width: 70%; max-width: 280px; height: 12px; }
+.skeleton-meter { width: 100%; height: 12px; border-radius: 999px; }
+.skeleton-stat { width: 70%; height: 26px; margin-top: 6px; }
+.skeleton-total { width: 220px; max-width: 70%; height: 34px; }
+.skeleton-list { display: grid; gap: 10px; }
+.skeleton-row { height: 52px; border-radius: var(--radius-md); }
+.skeleton-bar { height: 34px; border-radius: var(--radius-md); }
+
+/* 同期中の細いバー。すぐ終わる同期では出さない。 */
+.sync-progress {
+    position: fixed; top: 0; right: 0; left: 0; z-index: 6000; height: 2px; overflow: hidden;
+    opacity: 0; pointer-events: none; transition: opacity 200ms var(--ease);
+}
+.sync-progress::after {
+    content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 40%;
+    background: var(--primary); animation: indeterminate 1.1s ease-in-out infinite;
+}
+body.is-syncing .sync-progress { opacity: 1; transition-delay: 600ms; }
+
+/* ===== 確認ダイアログ ===== */
+.confirm-overlay { z-index: 1100; }
+.modal-confirm { width: 420px; }
+.confirm-body { display: grid; gap: 8px; padding: 24px 24px 8px; }
+.confirm-title { font-size: 17px; line-height: 1.5; }
+.confirm-message { color: var(--ink-2); font-size: 14px; line-height: 1.75; }
+.modal-confirm .modal-footer { padding-top: 16px; border-top: 0; }
+/* 白い文字が読みやすい濃さ（ライト・ダークとも4.5:1以上）の赤 */
+.btn-danger-solid { background: #c62f2f; color: #fff; }
+
+/* ===== 履歴の検索範囲 ===== */
+.scope-hint {
+    display: flex; align-items: center; gap: 8px; width: 100%; margin-bottom: 12px; padding: 12px 14px;
+    border: 1px dashed var(--line-strong); border-radius: var(--radius-md); background: var(--surface);
+    color: var(--accent-ink); font-size: 13px; font-weight: 600; text-align: left;
+}
+.scope-hint .icon { width: 18px; height: 18px; }
+
+/* ===== 確認画面の注意（読み取れなかった画像・二重登録） ===== */
+.review-alert {
+    display: flex; align-items: flex-start; gap: 10px; margin-bottom: 14px; padding: 12px 14px;
+    border: 1px solid var(--warning); border-radius: var(--radius-md); background: var(--warning-soft);
+    color: var(--warning-ink); font-size: 13px; line-height: 1.65;
+}
+.review-alert .icon { width: 18px; height: 18px; margin-top: 2px; }
+.review-alert ul { margin: 4px 0 0 1.2em; }
+.review-form .review-alert { margin-bottom: 0; }
+.field-help-warning { color: var(--warning-ink); }
+
+/* ===== 手入力のワンタップ入力 ===== */
+.quick-entries { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.quick-label { margin-right: 2px; color: var(--ink-3); font-size: 12px; font-weight: 700; }
+.chip-quick { display: inline-flex; align-items: center; max-width: 100%; }
+.chip-quick > span:not(.dot):not(.chip-sub) { max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip-sub { margin-left: 6px; color: var(--ink-3); font-weight: 500; font-variant-numeric: tabular-nums; }
+.quick-dates { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip-sm { min-height: 32px; padding: 0 12px; font-size: 12px; }
+
+/* ===== 期間選択シート ===== */
+.period-sheet { width: min(500px, 100%); }
+.period-sheet-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px;
+}
+.period-sheet-header .sheet-title { margin-bottom: 0; }
+.period-sheet-body { display: grid; gap: 16px; }
+.period-section { display: grid; gap: 8px; }
+.period-section-label { color: var(--ink-3); font-size: 12px; font-weight: 700; }
+.period-unit-tabs { display: flex; width: 100%; margin-bottom: 0; }
+.period-unit-tabs .segmented-item { flex: 1 1 0; padding: 0 6px; font-size: 13px; }
+.period-presets { margin-bottom: 0; }
+.period-custom-form { display: grid; gap: 10px; padding-top: 4px; border-top: 1px solid var(--line); }
+.period-date-range { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: end; gap: 8px; }
+.period-range-sep { padding-bottom: 11px; color: var(--ink-3); font-size: 14px; font-weight: 600; }
+.period-sheet-actions { margin-top: 2px; }
+
+/* ===== 履歴：リスト / レシート画像タブ & ギャラリー ===== */
+.history-view-tabs { margin-bottom: 14px; }
+.segmented-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+    background: var(--surface-3); color: var(--ink-2);
+    font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.segmented-item.is-active .segmented-badge { background: var(--accent-soft); color: var(--accent-ink); }
+
+.receipt-photo-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 14px;
+}
+.receipt-photo-card {
+    display: flex; flex-direction: column; overflow: hidden; text-align: left;
+    border: 1px solid var(--line); border-radius: var(--radius-lg);
+    background: var(--surface); box-shadow: var(--shadow-xs);
+    transition: transform 150ms var(--ease), border-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+.receipt-photo-card:active { transform: scale(0.985); }
+.receipt-photo-frame {
+    position: relative; aspect-ratio: 3 / 4; width: 100%; overflow: hidden;
+    background: var(--surface-2);
+}
+.receipt-photo-frame img {
+    display: block; width: 100%; height: 100%; object-fit: cover; object-position: top center;
+    opacity: 0; transition: opacity 220ms var(--ease);
+}
+.receipt-photo-frame.is-loaded img { opacity: 1; }
+.receipt-photo-placeholder {
+    position: absolute; inset: 0; display: grid; place-items: center; padding: 12px;
+    color: var(--ink-3); font-size: 12px; text-align: center;
+}
+.receipt-photo-frame.is-loading .receipt-photo-placeholder {
+    background: linear-gradient(90deg, var(--surface-2) 0%, var(--surface-3) 50%, var(--surface-2) 100%);
+    background-size: 200% 100%; animation: shimmer 1.4s ease-in-out infinite;
+}
+.receipt-photo-frame.is-loaded .receipt-photo-placeholder { display: none; }
+.receipt-photo-frame.is-error .receipt-photo-placeholder { color: var(--ink-3); background: var(--surface-2); }
+.receipt-photo-badges {
+    position: absolute; top: 8px; right: 8px; left: 8px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
+    pointer-events: none;
+}
+.receipt-photo-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 999px;
+    background: rgba(18, 18, 18, 0.76); color: #fff;
+    font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+    -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.receipt-photo-pill-warn { background: var(--warning); color: #1b1600; }
+.receipt-photo-meta {
+    display: grid; gap: 3px; padding: 10px 12px 11px; min-width: 0;
+}
+.receipt-photo-store {
+    overflow: hidden; color: var(--ink); font-size: 13px; font-weight: 700;
+    text-overflow: ellipsis; white-space: nowrap;
+}
+.receipt-photo-sub {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    color: var(--ink-3); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.receipt-photo-amount { color: var(--ink); font-size: 13px; font-weight: 700; }
+
+/* 同一写真に紐づく複数レシート切り替え（詳細シート内） */
+.photo-group-switcher {
+    display: grid; gap: 8px; margin-bottom: 16px; padding: 12px;
+    border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface-2);
+}
+.photo-group-label {
+    display: flex; align-items: center; gap: 6px;
+    color: var(--ink-2); font-size: 12px; font-weight: 700;
+}
+.photo-group-label .icon { width: 15px; height: 15px; }
+.photo-group-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.photo-group-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 34px; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 999px;
+    background: var(--surface); color: var(--ink-2); font-size: 12px; font-weight: 600;
+    font-variant-numeric: tabular-nums; max-width: 100%;
+}
+.photo-group-tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 12em; }
+.photo-group-tab.is-active {
+    border-color: var(--primary); background: var(--accent-soft); color: var(--accent-ink);
+}
+
+/* ===== 分析：品目集計スコープ ===== */
+.items-scope-bar { display: flex; align-items: center; justify-content: flex-end; margin-bottom: 10px; }
+
+/* ===== レシート確認：1件だけ破棄ボタン & バッチフッター ===== */
+.btn-danger-outline {
+    border-color: color-mix(in srgb, var(--critical-ink) 45%, var(--line-strong));
+    background: var(--surface);
+    color: var(--critical-ink);
+}
+.modal-review.is-batch-review .modal-footer #btn-modal-cancel {
+    margin-right: auto;
+    border-color: transparent;
+    background: transparent;
+    color: var(--ink-2);
+    padding: 0 10px;
+}
+
+@media (hover: hover) {
+    .receipt-photo-card:hover {
+        border-color: var(--line-strong);
+        box-shadow: var(--shadow-md);
+        transform: translateY(-1px);
+    }
+    .btn-danger-outline:hover:not(:disabled) {
+        background: var(--critical-soft);
+        border-color: var(--critical-ink);
+    }
+    .modal-review.is-batch-review .modal-footer #btn-modal-cancel:hover:not(:disabled) {
+        background: var(--surface-2);
+        color: var(--ink);
+    }
+    .photo-group-tab:hover:not(.is-active) { background: var(--surface-3); color: var(--ink); }
+}
+.btn-danger-outline:active:not(:disabled) { background: var(--critical-soft); }
+
+@media (max-width: 768px) {
+    .month-label { min-width: 96px; max-width: 185px; padding: 0 6px 0 10px; font-size: 13px; }
+    .receipt-photo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .receipt-photo-meta { padding: 8px 10px 9px; }
+    .period-date-range { grid-template-columns: minmax(0, 1fr); }
+    .period-range-sep { display: none; }
+    .modal-review.is-batch-review .modal-footer #btn-modal-discard-one { order: 1; flex: 0 0 auto; padding: 0 14px; }
+    .modal-review.is-batch-review .modal-footer #btn-modal-approve { order: 2; flex: 1 1 0; }
+    .modal-review.is-batch-review .modal-footer #btn-modal-cancel {
+        order: 3; flex: 1 1 100%; min-height: 36px; margin-right: 0;
+        font-size: 13px;
+    }
+    .items-scope-bar { justify-content: stretch; }
+    .items-scope-bar .segmented { width: 100%; }
+}
+@media (max-width: 380px) {
+    .month-label { min-width: 84px; max-width: 158px; font-size: 12px; }
+    .period-unit-tabs .segmented-item { font-size: 12px; padding: 0 4px; }
+}

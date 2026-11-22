@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import re
@@ -23,6 +23,8 @@ USERS = "platform_users"
 SIGNUP_REQUESTS = "signup_requests"
 HOUSEHOLDS = "households"
 INVITATIONS = "household_invitations"
+# APIを呼ぶたびに最終ログイン日時を書き込むと遅く高くなるため、間隔をあけて記録する。
+LOGIN_RECORD_INTERVAL = timedelta(hours=1)
 _client: Optional[firestore.Client] = None
 _client_lock = threading.Lock()
 
@@ -226,14 +228,18 @@ def authorize_identity(identity: "AuthenticatedUser", requested_household_id: st
         if selected is None:
             raise HTTPException(status_code=403, detail="選択した家計簿を利用できません。")
 
-        user_ref.set({
+        profile = {
             "email": identity.email,
             "name": identity.name or identity.email,
             "picture": identity.picture,
             "is_admin": bool(data.get("is_admin")) or is_admin_email,
-            "last_login_at": firestore.SERVER_TIMESTAMP,
-            "updated_at": firestore.SERVER_TIMESTAMP,
-        }, merge=True)
+        }
+        if _needs_login_record(data, profile):
+            user_ref.set({
+                **profile,
+                "last_login_at": firestore.SERVER_TIMESTAMP,
+                "updated_at": firestore.SERVER_TIMESTAMP,
+            }, merge=True)
         return AuthenticatedUser(
             subject=identity.subject,
             email=identity.email,
@@ -253,6 +259,17 @@ def authorize_identity(identity: "AuthenticatedUser", requested_household_id: st
     except Exception as exc:
         logger.error("Account authorization failed", exc_info=True)
         raise TenantStorageError("利用者権限を確認できませんでした。") from exc
+
+
+def _needs_login_record(stored: Dict[str, Any], profile: Dict[str, Any]) -> bool:
+    if any(stored.get(key) != value for key, value in profile.items()):
+        return True
+    last_login = stored.get("last_login_at")
+    if not isinstance(last_login, datetime):
+        return True
+    if last_login.tzinfo is None:
+        last_login = last_login.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last_login >= LOGIN_RECORD_INTERVAL
 
 
 def require_household_owner(user: "AuthenticatedUser") -> None:

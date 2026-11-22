@@ -240,7 +240,13 @@
             const item = button.closest('.admin-billing-item');
             const limitInput = item?.querySelector(`[data-usage-limit-input="${CSS.escape(householdId)}"]`);
             const balanceInput = item?.querySelector(`[data-balance-input="${CSS.escape(householdId)}"]`);
-            if (zeroButton && !window.confirm('支払い確認または免除として、この家計簿の未精算残高を0円にしますか？月別利用履歴は残ります。')) return;
+            if (zeroButton) {
+                const message = { title: '未精算残高を0円にしますか？', message: '支払いを確認したとき、または免除するときに使います。月別の利用履歴は残ります。', confirmLabel: '0円にする' };
+                const confirmed = typeof window.KakeiboConfirm === 'function'
+                    ? await window.KakeiboConfirm(message)
+                    : window.confirm(message.title);
+                if (!confirmed) return;
+            }
             const actionButtons = item?.querySelectorAll('[data-save-billing], [data-zero-balance]') || [];
             actionButtons.forEach(actionButton => { actionButton.disabled = true; });
             try {

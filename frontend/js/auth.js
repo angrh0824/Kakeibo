@@ -167,9 +167,16 @@
         window.visualViewport?.addEventListener('scroll', requestAuthViewportSync, { passive: true });
     }
 
+    // 最初の確認中の印（auth-pending）は、描画前に boot.js が <html> に付ける。
+    function clearPending() {
+        document.documentElement.classList.remove('auth-pending');
+        document.body.classList.remove('auth-pending');
+    }
+
     function showGate(message = '') {
+        clearPending();
         document.body.classList.add('auth-required');
-        document.body.classList.remove('authenticated', 'auth-pending');
+        document.body.classList.remove('authenticated');
         const gate = document.getElementById('auth-gate');
         if (gate) gate.setAttribute('aria-hidden', 'false');
         requestAuthViewportSync();
@@ -178,7 +185,8 @@
     }
 
     function hideGate(user) {
-        document.body.classList.remove('auth-required', 'auth-pending');
+        clearPending();
+        document.body.classList.remove('auth-required');
         document.body.classList.add('authenticated');
         const gate = document.getElementById('auth-gate');
         if (gate) gate.setAttribute('aria-hidden', 'true');
@@ -258,8 +266,8 @@
             scheduleRefresh(token);
             const refreshedSameUser = previousSubject && previousSubject === user.subject && document.body.classList.contains('authenticated');
             hideGate(user);
-            // 裏での更新なら画面はそのまま。初回ログインやアカウント変更のときだけ読み込み直す。
-            if (!refreshedSameUser) window.dispatchEvent(new CustomEvent('kakeibo:authenticated', { detail: user }));
+            // 裏での更新なら画面はそのまま（離れていた間の変更だけ読み込む）。初回ログインやアカウント変更のときは読み込み直す。
+            window.dispatchEvent(new CustomEvent(refreshedSameUser ? 'kakeibo:token-refreshed' : 'kakeibo:authenticated', { detail: user }));
         } catch (error) {
             clearSession();
             setAutoStatus('');
@@ -357,9 +365,11 @@
         try {
             const googleIdentity = await waitForGoogleIdentity();
             initializeGoogle(googleIdentity);
+            // FedCMでは「表示されなかった」「スキップされた」の通知は廃止予定のため使わない。
+            // 閉じられた通知か、待ち時間の打ち切りでボタンでのログインに切り替える。
             googleIdentity.prompt(notification => {
-                const skipped = notification?.isNotDisplayed?.() || notification?.isSkippedMoment?.() || notification?.isDismissedMoment?.();
-                if (skipped && !document.body.classList.contains('authenticated')) {
+                const dismissed = notification?.isDismissedMoment?.() && notification?.getDismissedReason?.() !== 'credential_returned';
+                if (dismissed && !document.body.classList.contains('authenticated')) {
                     window.clearTimeout(autoSignInTimer);
                     autoSignInActive = false;
                     setAutoStatus('');
@@ -389,23 +399,8 @@
         if (!token || tokenExpiresAt(token) - Date.now() < REFRESH_BEFORE_MS) silentRefresh();
     }
 
-    async function initialize() {
-        initializeAuthViewport();
-        document.getElementById('btn-sign-out')?.addEventListener('click', () => {
-            clearSession();
-            remove(LAST_LOGIN_KEY);
-            // ログアウトした直後に自動でまたログインしないようにする。
-            window.google?.accounts?.id?.disableAutoSelect();
-            window.dispatchEvent(new CustomEvent('kakeibo:signed-out'));
-            showGate('ログアウトしました。');
-        });
-        document.addEventListener('visibilitychange', refreshIfNeeded);
-        window.addEventListener('focus', refreshIfNeeded);
-        if (!enabled) {
-            document.body.classList.remove('auth-pending', 'auth-required');
-            setSidebarUser(null);
-            return;
-        }
+    // 保存済みのログインで入れるか確かめる。通信できないときは、つながりしだい自動でやり直す。
+    async function resumeSession() {
         const token = getToken();
         if (!token) {
             showGate();
@@ -419,14 +414,38 @@
             window.dispatchEvent(new CustomEvent('kakeibo:authenticated', { detail: user }));
         } catch (error) {
             if (!error?.status) {
-                // 電波が弱いだけならログイン状態は消さず、開き直したときにそのまま使う。
-                showGate('通信できませんでした。電波の良い場所でもう一度開いてください。');
+                // 電波が弱いだけならログイン状態は消さず、つながったら自動でもう一度試す。
+                showGate('通信できませんでした。電波が戻ると自動でもう一度試します。');
+                window.addEventListener('online', () => {
+                    if (!document.body.classList.contains('authenticated')) resumeSession();
+                }, { once: true });
                 return;
             }
             clearSession();
             showGate(error.status === 401 ? '' : (error instanceof Error ? error.message : 'ログインの有効期限が切れました。'));
             if (error.status === 401) tryAutoSignIn();
         }
+    }
+
+    async function initialize() {
+        initializeAuthViewport();
+        document.getElementById('btn-sign-out')?.addEventListener('click', () => {
+            clearSession();
+            remove(LAST_LOGIN_KEY);
+            // ログアウトした直後に自動でまたログインしないようにする。
+            window.google?.accounts?.id?.disableAutoSelect();
+            window.dispatchEvent(new CustomEvent('kakeibo:signed-out'));
+            showGate('ログアウトしました。');
+        });
+        document.addEventListener('visibilitychange', refreshIfNeeded);
+        window.addEventListener('focus', refreshIfNeeded);
+        if (!enabled) {
+            clearPending();
+            document.body.classList.remove('auth-required');
+            setSidebarUser(null);
+            return;
+        }
+        await resumeSession();
     }
 
     window.KakeiboAuth = {

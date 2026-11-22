@@ -7,10 +7,15 @@ from app.api.endpoints import router as api_router
 logging.basicConfig(level=logging.INFO if settings.DEBUG else logging.WARNING)
 logger = logging.getLogger(__name__)
 
+# ログイン必須の本番環境では、API一覧（/docs など）を外部に公開しない。
+expose_docs = not settings.AUTH_REQUIRED
 app = FastAPI(
     title=settings.APP_NAME,
     description="OpenRouterマルチモーダルAIを用いた次世代家計簿 API",
-    version="2.0.0"
+    version="2.0.0",
+    docs_url="/docs" if expose_docs else None,
+    redoc_url="/redoc" if expose_docs else None,
+    openapi_url="/openapi.json" if expose_docs else None,
 )
 frontend_origins = [origin.strip() for origin in settings.FRONTEND_ORIGINS.split(",") if origin.strip()]
 if not frontend_origins:

@@ -13,6 +13,11 @@
         if (typeof window.showToast === 'function') window.showToast(message, icon);
     }
 
+    function confirmAction(options) {
+        if (typeof window.KakeiboConfirm === 'function') return window.KakeiboConfirm({ cancelLabel: 'キャンセル', ...options });
+        return Promise.resolve(window.confirm(options.title));
+    }
+
     function empty(message) {
         return `<p class="settings-help">${esc(message)}</p>`;
     }
@@ -183,7 +188,10 @@
             const removeButton = event.target.closest('[data-remove-member]');
             const cancelButton = event.target.closest('[data-cancel-invitation]');
             if (!removeButton && !cancelButton) return;
-            if (!window.confirm(removeButton ? 'このメンバーを家計簿から解除しますか？' : 'この招待を取り消しますか？')) return;
+            const confirmed = await confirmAction(removeButton
+                ? { title: 'このメンバーを家計簿から外しますか？', message: '外した人は、この家計簿の記録を見られなくなります。', confirmLabel: 'メンバーから外す', danger: true }
+                : { title: 'この招待を取り消しますか？', confirmLabel: '招待を取り消す', danger: true });
+            if (!confirmed) return;
             const path = removeButton
                 ? `/household/members/${encodeURIComponent(removeButton.dataset.removeMember)}`
                 : `/household/invitations/${encodeURIComponent(cancelButton.dataset.cancelInvitation)}`;
@@ -202,7 +210,7 @@
             if (!approve && !ban && !unban) return;
             const subject = approve?.dataset.approveUser || ban?.dataset.banUser || unban?.dataset.unbanUser;
             const action = approve ? 'approve' : ban ? 'ban' : 'unban';
-            if (ban && !window.confirm('このアカウントを直ちに利用停止（BAN）しますか？')) return;
+            if (ban && !await confirmAction({ title: 'このアカウントを利用停止にしますか？', message: 'すぐにログインできなくなります。あとからBAN解除で戻せます。', confirmLabel: '利用停止にする', danger: true })) return;
             const path = action === 'approve'
                 ? `/admin/signup-requests/${encodeURIComponent(subject)}/approve`
                 : `/admin/users/${encodeURIComponent(subject)}/${action}`;

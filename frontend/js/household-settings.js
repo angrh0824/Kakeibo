@@ -19,6 +19,10 @@
     let current = normalize({ categories: DEFAULT_CATEGORIES, monthly_budget: 0, recurring: [] });
     let mode = 'default'; // default | server | local
     let loadPromise = null;
+    // 一度でも読み込めたか。読み込む前に保存すると、初期値でサーバーの設定を上書きしてしまう。
+    let loaded = false;
+    // 家計簿を切り替えたら増やし、切り替え前に始めた読み込みの結果を捨てる。
+    let generation = 0;
 
     function clone(value) {
         return JSON.parse(JSON.stringify(value));
@@ -133,19 +137,25 @@
 
     async function load({ force = false } = {}) {
         if (loadPromise && !force) return loadPromise;
-        loadPromise = (async () => {
+        const runGeneration = generation;
+        const before = snapshot();
+        const promise = (async () => {
             if (!window.KakeiboShared) return current;
             try {
                 const response = await window.KakeiboShared.request('/household/settings');
+                if (runGeneration !== generation) return current;
                 if (isUnsupported(response.status)) {
                     const local = readLocal();
                     current = normalize(local || { categories: DEFAULT_CATEGORIES, is_default: true });
                     mode = 'local';
+                    loaded = true;
                 } else {
                     const payload = await response.json().catch(() => ({}));
-                    if (!response.ok) throw new Error(payload.detail || `設定を読み込めませんでした (${response.status})`);
+                    if (runGeneration !== generation) return current;
+                    if (!response.ok) throw new Error(window.KakeiboShared.detailMessage?.(payload.detail, '') || `設定を読み込めませんでした (${response.status})`);
                     current = normalize(payload.settings);
                     mode = 'server';
+                    loaded = true;
                     // サーバー更新前に端末へ保存していた設定があり、サーバー側がまだ初期値なら移しておく。
                     const local = readLocal();
                     if (local && payload.settings?.is_default) {
@@ -165,20 +175,33 @@
                     }
                 }
             } catch (error) {
+                if (runGeneration !== generation) return current;
                 console.warn('家計簿の設定を読み込めませんでした。', error);
                 const local = readLocal();
-                if (local) current = normalize(local);
+                if (local && mode !== 'server') current = normalize(local);
                 if (mode === 'default') mode = local ? 'local' : 'default';
+                if (mode === 'local') loaded = true;
             } finally {
-                loadPromise = null;
+                if (loadPromise === promise) loadPromise = null;
             }
-            announce();
+            // 内容が変わったときだけ知らせて、同じ設定での描き直しを避ける。
+            if (snapshot() !== before) announce();
             return current;
         })();
-        return loadPromise;
+        loadPromise = promise;
+        return promise;
+    }
+
+    function snapshot() {
+        return `${mode}|${JSON.stringify(payloadOf(current))}`;
+    }
+
+    function ensureLoaded() {
+        if (!loaded) throw new Error('設定をまだ読み込めていません。通信状態を確認して、少し待ってからもう一度お試しください。');
     }
 
     async function save(next) {
+        ensureLoaded();
         const normalized = normalize(next);
         if (mode === 'local' || mode === 'default') {
             const response = await window.KakeiboShared?.request('/household/settings', {
@@ -194,7 +217,7 @@
             }
             if (response && !isUnsupported(response.status)) {
                 const payload = await response.json().catch(() => ({}));
-                throw new Error(detailText(payload.detail) || '設定を保存できませんでした。');
+                throw new Error(window.KakeiboShared?.detailMessage?.(payload.detail, '') || '設定を保存できませんでした。');
             }
             current = normalized;
             mode = 'local';
@@ -211,17 +234,9 @@
         return current;
     }
 
-    function detailText(detail) {
-        if (typeof detail === 'string') return detail;
-        if (Array.isArray(detail) && detail.length) {
-            const message = String(detail[0]?.msg || '');
-            return message.replace(/^Value error,\s*/, '');
-        }
-        return '';
-    }
-
     // カテゴリ名の変更、または別カテゴリへの統合。記録の品目もまとめて変更する。
     async function reassignCategory(fromName, toName, receipts = []) {
+        ensureLoaded();
         if (mode === 'server') {
             const payload = await window.KakeiboShared.requestJson('/household/categories/reassign', {
                 method: 'POST',
@@ -379,7 +394,11 @@
         recurringId,
         localIso,
         mode: () => mode,
+        isLoaded: () => loaded,
         reset() {
+            generation += 1;
+            loadPromise = null;
+            loaded = false;
             current = normalize({ categories: DEFAULT_CATEGORIES, monthly_budget: 0, recurring: [] });
             mode = 'default';
             announce();

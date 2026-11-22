@@ -13,7 +13,7 @@ from google.cloud import firestore
 from app.auth import AuthenticatedUser
 from app.config import settings
 from app.models import ItemMasterUpdate, ReceiptWrite
-from app.services.image_storage import ImageStorageError, delete_receipt_image
+from app.services.image_storage import ImageStorageError, delete_receipt_image, validate_household_image
 from app.services.tenant_service import legacy_household_id
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,10 @@ class SharedStorageError(RuntimeError):
 
 class ReceiptNotFoundError(SharedStorageError):
     """Raised when a receipt document does not exist in the selected household."""
+
+
+class InvalidReceiptError(SharedStorageError):
+    """Raised when a receipt refers to data the household cannot use."""
 
 
 def _firestore_client() -> firestore.Client:
@@ -145,6 +149,7 @@ def create_receipt(household_id: str, payload: ReceiptWrite, user: Authenticated
         ensure_legacy_family_migrated(household_id)
         document = _receipts_collection(household_id).document(uuid.uuid4().hex)
         data = payload.model_dump(mode="json")
+        _check_image_reference(household_id, data.get("image_storage"))
         data.update({
             "household_id": household_id,
             "created_at": firestore.SERVER_TIMESTAMP,
@@ -170,8 +175,11 @@ def update_receipt(household_id: str, receipt_id: str, payload: ReceiptWrite, us
             raise ReceiptNotFoundError("レシートが見つかりません。")
         previous = existing.to_dict() or {}
         data = payload.model_dump(mode="json")
-        if data.get("image_storage") is None and previous.get("image_storage"):
-            data["image_storage"] = previous["image_storage"]
+        previous_image = previous.get("image_storage") or {}
+        if data.get("image_storage") is None and previous_image:
+            data["image_storage"] = previous_image
+        elif (data.get("image_storage") or {}).get("object_name") != previous_image.get("object_name"):
+            _check_image_reference(household_id, data.get("image_storage"))
         data.update({
             "household_id": household_id,
             "updated_at": firestore.SERVER_TIMESTAMP,
@@ -186,12 +194,21 @@ def update_receipt(household_id: str, receipt_id: str, payload: ReceiptWrite, us
         raise SharedStorageError("レシートを更新できませんでした。") from exc
 
 
+def _check_image_reference(household_id: str, image_storage: Optional[Dict[str, Any]]) -> None:
+    """Reject receipts that point at another household's stored image."""
+    object_name = str((image_storage or {}).get("object_name") or "")
+    if not object_name:
+        return
+    try:
+        validate_household_image(object_name, household_id)
+    except ImageStorageError as exc:
+        raise InvalidReceiptError("この家計簿で読み取った画像ではありません。") from exc
+
+
 def _image_is_referenced(household_id: str, object_name: str) -> bool:
-    for snapshot in _receipts_collection(household_id).stream():
-        storage = (snapshot.to_dict() or {}).get("image_storage") or {}
-        if storage.get("object_name") == object_name:
-            return True
-    return False
+    # 1枚の写真に複数のレシートがある場合、ほかの記録がまだ同じ画像を使っている。
+    query = _receipts_collection(household_id).where("image_storage.object_name", "==", object_name).limit(1)
+    return any(True for _ in query.stream())
 
 
 def delete_receipt(household_id: str, receipt_id: str) -> Dict[str, Any]:
@@ -209,7 +226,7 @@ def delete_receipt(household_id: str, receipt_id: str) -> Dict[str, Any]:
         object_name = str(image_storage.get("object_name") or "")
         if object_name and not _image_is_referenced(household_id, object_name):
             try:
-                image_deleted = delete_receipt_image(object_name)
+                image_deleted = delete_receipt_image(validate_household_image(object_name, household_id))
             except ImageStorageError:
                 logger.warning("Receipt deleted but its orphan image could not be removed", exc_info=True)
         return {"receipt": receipt, "image_deleted": image_deleted}

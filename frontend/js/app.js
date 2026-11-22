@@ -13,15 +13,34 @@ const appData = {
 // ===== 状態 =====
 let currentPage = 'dashboard';
 let currentMonth = startOfMonth(new Date());
+let periodUnit = 'month'; // 'week' | 'month' | 'quarter' | 'year' | 'custom'
+let periodAnchor = startOfDay(new Date());
+let customPeriodStart = startOfMonth(new Date());
+let customPeriodEnd = endOfDay(new Date());
+let customPeriodPreset = ''; // '' | 'last-6m' | 'last-12m' | 'all'
 let charts = {};
 let reviewItems = [];
 let lastSharedSyncAt = 0;
 let sharedSyncPromise = null;
 let sharedSyncFailed = false;
+// 前回読み込んだ記録の内容。同じなら描き直さない。
+let receiptsSignature = '';
+// 家計簿の切り替えやログアウトで増やし、それ以前に始めた読み込みの結果を捨てる。
+let syncGeneration = 0;
 let detailImageObjectUrl = '';
 let analysisTab = 'trend';
-let trendRange = 6;
+let itemsScope = 'all'; // 'all' | 'period'
+let historyView = 'list'; // 'list' | 'images'
 let historyFilter = 'all';
+// 履歴の検索範囲。'month' は表示中の期間だけ、'all' はすべての期間。
+let historyScope = 'month';
+// 認証済みレシート画像のメモリキャッシュ（家計簿ID+オブジェクト名+種別ごと）
+const receiptImageCache = new Map();
+const imageFetchQueue = [];
+let activeImageFetches = 0;
+const MAX_CONCURRENT_IMAGE_FETCHES = 4;
+let galleryObserver = null;
+let galleryRenderGeneration = 0;
 
 const PAGE_META = {
     dashboard: { title: 'ホーム', hash: 'home', month: true },
@@ -31,8 +50,181 @@ const PAGE_META = {
 };
 
 // ===== ユーティリティ =====
+function startOfDay(date) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+}
+
+function endOfDay(date) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate(), 23, 59, 59, 999);
+}
+
+function startOfWeek(date) {
+    const d = startOfDay(date);
+    const diff = (d.getDay() + 6) % 7; // 月曜始まり
+    d.setDate(d.getDate() - diff);
+    return d;
+}
+
+function endOfWeek(date) {
+    const s = startOfWeek(date);
+    s.setDate(s.getDate() + 6);
+    return endOfDay(s);
+}
+
 function startOfMonth(date) {
     return new Date(date.getFullYear(), date.getMonth(), 1);
+}
+
+function endOfMonth(date) {
+    return endOfDay(new Date(date.getFullYear(), date.getMonth() + 1, 0));
+}
+
+function startOfQuarter(date) {
+    return new Date(date.getFullYear(), Math.floor(date.getMonth() / 3) * 3, 1);
+}
+
+function endOfQuarter(date) {
+    return endOfDay(new Date(date.getFullYear(), Math.floor(date.getMonth() / 3) * 3 + 3, 0));
+}
+
+function startOfYear(date) {
+    return new Date(date.getFullYear(), 0, 1);
+}
+
+function endOfYear(date) {
+    return endOfDay(new Date(date.getFullYear(), 11, 31));
+}
+
+function diffDaysInclusive(start, end) {
+    return Math.max(1, Math.round((startOfDay(end) - startOfDay(start)) / 86400000) + 1);
+}
+
+function monthsBetween(start, end) {
+    const months = [];
+    let cursor = startOfMonth(start);
+    const last = startOfMonth(end);
+    while (cursor <= last) {
+        months.push(new Date(cursor.getFullYear(), cursor.getMonth(), 1));
+        cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1);
+    }
+    return months;
+}
+
+function formatShortDateRange(start, end, now = new Date()) {
+    const sameYearAsNow = start.getFullYear() === now.getFullYear() && end.getFullYear() === now.getFullYear();
+    const fmt = d => sameYearAsNow
+        ? `${d.getMonth() + 1}/${d.getDate()}`
+        : `${d.getFullYear() % 100}/${d.getMonth() + 1}/${d.getDate()}`;
+    if (dayKey(start) === dayKey(end)) return fmt(start);
+    return `${fmt(start)}〜${fmt(end)}`;
+}
+
+function isDateInPeriod(date, period) {
+    return isValidDate(date) && date >= period.start && date <= period.end;
+}
+
+function getActivePeriod(now = new Date()) {
+    let start;
+    let end;
+    let label;
+    let fullLabel;
+    if (periodUnit === 'week') {
+        start = startOfWeek(periodAnchor);
+        end = endOfWeek(periodAnchor);
+        label = formatShortDateRange(start, end, now);
+        fullLabel = `${start.getFullYear()}年 ${start.getMonth() + 1}/${start.getDate()}〜${end.getMonth() + 1}/${end.getDate()}（週）`;
+    } else if (periodUnit === 'quarter') {
+        const q = Math.floor(periodAnchor.getMonth() / 3) + 1;
+        start = startOfQuarter(periodAnchor);
+        end = endOfQuarter(periodAnchor);
+        label = `${start.getFullYear()}年 Q${q}`;
+        fullLabel = `${start.getFullYear()}年 Q${q}（${start.getMonth() + 1}〜${end.getMonth() + 1}月）`;
+    } else if (periodUnit === 'year') {
+        start = startOfYear(periodAnchor);
+        end = endOfYear(periodAnchor);
+        label = `${start.getFullYear()}年`;
+        fullLabel = `${start.getFullYear()}年`;
+    } else if (periodUnit === 'custom') {
+        start = startOfDay(customPeriodStart);
+        end = endOfDay(customPeriodEnd);
+        if (start > end) {
+            const tmp = start;
+            start = startOfDay(end);
+            end = endOfDay(tmp);
+        }
+        const rangeText = formatShortDateRange(start, end, now);
+        if (customPeriodPreset === 'last-6m') {
+            label = '直近6か月';
+            fullLabel = `直近6か月（${rangeText}）`;
+        } else if (customPeriodPreset === 'last-12m') {
+            label = '直近12か月';
+            fullLabel = `直近12か月（${rangeText}）`;
+        } else if (customPeriodPreset === 'all') {
+            label = '全期間';
+            fullLabel = `全期間（${rangeText}）`;
+        } else {
+            label = rangeText;
+            fullLabel = `${formatDate(start)}〜${formatDate(end)}`;
+        }
+    } else {
+        start = startOfMonth(periodAnchor);
+        end = endOfMonth(periodAnchor);
+        label = formatMonthLabel(start);
+        fullLabel = formatMonthLabel(start);
+    }
+    const todayEnd = endOfDay(now);
+    const todayStart = startOfDay(now);
+    const isCurrent = now >= start && now <= end;
+    const isFuture = start > todayEnd;
+    const isPast = end < todayStart;
+    return {
+        unit: periodUnit,
+        preset: periodUnit === 'custom' ? customPeriodPreset : '',
+        start,
+        end,
+        label,
+        fullLabel,
+        isCurrent,
+        isFuture,
+        isPast,
+        daysCount: diffDaysInclusive(start, end),
+        months: monthsBetween(start, end)
+    };
+}
+
+function getPreviousPeriod(period) {
+    let start;
+    let end;
+    let label;
+    if (period.unit === 'week') {
+        start = new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() - 7);
+        end = endOfDay(new Date(period.end.getFullYear(), period.end.getMonth(), period.end.getDate() - 7));
+        label = '前の週';
+    } else if (period.unit === 'month') {
+        start = new Date(period.start.getFullYear(), period.start.getMonth() - 1, 1);
+        end = endOfMonth(start);
+        label = '先月';
+    } else if (period.unit === 'quarter') {
+        start = new Date(period.start.getFullYear(), period.start.getMonth() - 3, 1);
+        end = endOfQuarter(start);
+        label = '前の四半期';
+    } else if (period.unit === 'year') {
+        start = new Date(period.start.getFullYear() - 1, 0, 1);
+        end = endOfYear(start);
+        label = '前年';
+    } else {
+        end = endOfDay(new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() - 1));
+        start = startOfDay(new Date(end.getFullYear(), end.getMonth(), end.getDate() - (period.daysCount - 1)));
+        label = '前の同期間';
+    }
+    return {
+        unit: period.unit,
+        start,
+        end,
+        label,
+        daysCount: diffDaysInclusive(start, end),
+        months: monthsBetween(start, end)
+    };
 }
 
 function formatCurrency(amount) {
@@ -65,11 +257,26 @@ function formatPercent(ratio, { signed = true } = {}) {
 // 日付だけの文字列はUTCではなく端末のローカル日付として扱う。
 function parseDate(value) {
     if (value instanceof Date) return value;
-    const text = String(value || '');
-    const dateOnly = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const text = String(value || '').trim();
+    const dateOnly = text.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
     if (dateOnly) return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]), 12);
     const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+    // 「2025年9月27日 18:46」「2025-09-27 18:46」など、ブラウザによって読めない形式を補う。
+    const loose = text.match(/(\d{4})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*日?(?:\D+?(\d{1,2})\s*[:時]\s*(\d{1,2}))?/);
+    if (loose) {
+        const [, year, month, day, hour, minute] = loose;
+        return new Date(Number(year), Number(month) - 1, Number(day), hour === undefined ? 12 : Number(hour), minute === undefined ? 0 : Number(minute));
+    }
     return parsed;
+}
+
+// 日時の入力欄（datetime-local）は「YYYY-MM-DDTHH:MM」しか受け付けないため、形式をそろえる。
+function toDateTimeInputValue(value) {
+    if (!String(value || '').trim()) return '';
+    const date = parseDate(value);
+    if (!isValidDate(date)) return '';
+    return `${dayKey(date)}T${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 function isValidDate(date) {
@@ -242,8 +449,26 @@ function getMonthEntries(date = currentMonth) {
     return { actual, virtual: recurring.entries, pending: recurring.pending, all: [...actual, ...recurring.entries] };
 }
 
+// 任意の期間（週・月・四半期・年・選択期間）に含まれる記録と固定費を返す。
+function getPeriodEntries(period = getActivePeriod()) {
+    const actual = appData.receipts.filter(receipt => isDateInPeriod(parseDate(receipt.date), period));
+    const virtual = [];
+    const pending = [];
+    period.months.forEach(monthDate => {
+        const monthActual = receiptsInMonth(monthDate);
+        const recurring = window.KakeiboSettings?.recurringForMonth?.(monthDate.getFullYear(), monthDate.getMonth(), monthActual) || { entries: [], pending: [] };
+        recurring.entries.forEach(entry => {
+            if (isDateInPeriod(parseDate(entry.date), period)) virtual.push(entry);
+        });
+        recurring.pending.forEach(item => {
+            if (isDateInPeriod(parseDate(item.date), period)) pending.push(item);
+        });
+    });
+    return { actual, virtual, pending, all: [...actual, ...virtual] };
+}
+
 function getMonthReceipts() {
-    return getMonthEntries(currentMonth).all;
+    return getPeriodEntries(getActivePeriod()).all;
 }
 
 function sortByDateDesc(entries) {
@@ -322,35 +547,64 @@ async function loadSharedData({ announce = false, force = false } = {}) {
     if (window.KakeiboAuth?.enabled && !window.KakeiboAuth.getToken()) return false;
     if (sharedSyncPromise) return sharedSyncPromise;
 
+    const generation = syncGeneration;
     updateStorageStatus('共有データを同期中...');
     document.body.classList.add('is-syncing');
-    sharedSyncPromise = (async () => {
+    let promise = null;
+    promise = (async () => {
         try {
             const [payload] = await Promise.all([
                 window.KakeiboShared.requestJson('/receipts'),
                 window.KakeiboSettings?.load?.({ force }) || Promise.resolve()
             ]);
-            if (!applySharedData(payload)) throw new Error('共有データの形式が不正です。');
+            // 読み込み中に家計簿を切り替えた場合、前の家計簿の結果は使わない。
+            if (generation !== syncGeneration) return false;
+            // 日付が変わったら「今日」の表示も変わるので、日付も比較に含める。
+            const signature = `${dayKey(new Date())}|${JSON.stringify(payload?.receipts ?? payload)}`;
+            const firstLoad = !lastSharedSyncAt;
+            const changed = firstLoad || signature !== receiptsSignature;
+            if (changed && !applySharedData(payload)) throw new Error('共有データの形式が不正です。');
+            receiptsSignature = signature;
             clearLegacyLocalData();
             lastSharedSyncAt = Date.now();
             sharedSyncFailed = false;
             updateStorageStatus();
-            renderCurrentPage();
+            // 内容が同じなら描き直さない（アプリに戻るたびにグラフが動き直すのを防ぐ）。
+            if (changed) renderCurrentPage();
             if (announce) showToast(`${appData.receipts.length}件の記録を同期しました`, 'sync');
             return true;
         } catch (error) {
+            if (generation !== syncGeneration) return false;
             console.error('共有データの同期に失敗しました。', error);
+            const wasLoading = !lastSharedSyncAt && !sharedSyncFailed;
             sharedSyncFailed = true;
             updateStorageStatus('共有データを同期できませんでした');
+            if (wasLoading) renderCurrentPage();
             if (announce) showToast(error instanceof Error ? error.message : '共有データを同期できませんでした', 'alert');
             return false;
         } finally {
-            sharedSyncPromise = null;
-            document.body.classList.remove('is-syncing');
+            if (sharedSyncPromise === promise) {
+                sharedSyncPromise = null;
+                document.body.classList.remove('is-syncing');
+            }
             updateSyncBanner();
         }
     })();
-    return sharedSyncPromise;
+    sharedSyncPromise = promise;
+    return promise;
+}
+
+// ログイン直後の最初の読み込み中。記録がない人向けの案内や「記録はありません」を一瞬見せないために使う。
+function isInitialLoading() {
+    return !lastSharedSyncAt && !sharedSyncFailed;
+}
+
+function skeletonRows(count, className = 'skeleton-row') {
+    return `<div class="skeleton-list" aria-hidden="true">${Array.from({ length: count }, () => `<span class="skeleton ${className}"></span>`).join('')}</div>`;
+}
+
+function loadingState(label = '記録を読み込んでいます…') {
+    return `<div class="loading-state" role="status">${skeletonRows(4)}<span class="visually-hidden">${escapeHtml(label)}</span></div>`;
 }
 
 function refreshSharedDataIfStale() {
@@ -359,9 +613,28 @@ function refreshSharedDataIfStale() {
     }
 }
 
+function clearReceiptImageCache() {
+    galleryRenderGeneration += 1;
+    imageFetchQueue.length = 0;
+    if (galleryObserver) {
+        galleryObserver.disconnect();
+        galleryObserver = null;
+    }
+    receiptImageCache.forEach(entry => {
+        if (entry?.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+    });
+    receiptImageCache.clear();
+}
+
 function clearInMemoryData() {
+    syncGeneration += 1;
+    sharedSyncPromise = null;
+    receiptsSignature = '';
+    clearReceiptImageCache();
+    document.body.classList.remove('is-syncing');
     appData.receipts.splice(0, appData.receipts.length);
     lastSharedSyncAt = 0;
+    sharedSyncFailed = false;
     window.KakeiboSettings?.reset?.();
     renderCurrentPage();
     updateStorageStatus('ログインすると選択中の家計簿を読み込みます');
@@ -388,16 +661,18 @@ function showToast(message, iconName = 'check') {
 }
 
 // ===== モーダル共通（フォーカスとEscキー） =====
+// onRequestClose: Esc・戻る操作・背景のタップで閉じようとしたときの処理（確認を挟む場合に使う）。
 const overlayStack = [];
 
-function openOverlay(element, { onClose, focus } = {}) {
+function openOverlay(element, { onClose, focus, onRequestClose } = {}) {
     if (!element) return;
-    const entry = { element, onClose, returnFocus: document.activeElement };
+    const entry = { element, onClose, onRequestClose, returnFocus: document.activeElement };
     overlayStack.push(entry);
     element.hidden = false;
     element.classList.add('active');
     element.setAttribute('aria-hidden', 'false');
     document.body.classList.add('has-overlay');
+    pushOverlayHistory();
     requestAnimationFrame(() => {
         const target = (focus && element.querySelector(focus))
             || element.querySelector('[autofocus]')
@@ -421,31 +696,142 @@ function closeOverlay(element, { silent = false } = {}) {
     if (!silent && typeof entry.onClose === 'function') entry.onClose();
     const back = entry.returnFocus;
     if (wasTop && back && typeof back.focus === 'function' && document.contains(back)) back.focus({ preventScroll: true });
+    releaseOverlayHistory();
 }
 
 function topOverlay() {
     return overlayStack[overlayStack.length - 1]?.element || null;
 }
 
+// 閉じる操作の入口。確認が必要なシートは onRequestClose で判断する。
+function requestCloseTopOverlay() {
+    const entry = overlayStack[overlayStack.length - 1];
+    if (!entry) return;
+    if (typeof entry.onRequestClose === 'function') entry.onRequestClose();
+    else closeOverlay(entry.element);
+}
+
 document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
-    const lightbox = document.getElementById('image-lightbox');
-    if (lightbox && !lightbox.hidden) return;
-    const top = topOverlay();
-    if (!top) return;
+    if (lightboxIsOpen()) return;
+    if (!topOverlay()) return;
     event.preventDefault();
-    if (top.id === 'receipt-modal') {
-        document.getElementById('close-modal')?.click();
+    requestCloseTopOverlay();
+});
+
+// ===== スマホの「戻る」操作 =====
+// シートやダイアログが開いているときの「戻る」は、それを閉じるだけにする（アプリから出ない）。
+// ホーム以外のタブで「戻る」とホームへ戻り、ホームでもう一度「戻る」とアプリを閉じる。
+const backNavigation = { overlayEntry: false, ignoredPops: 0 };
+
+function lightboxIsOpen() {
+    const lightbox = document.getElementById('image-lightbox');
+    return Boolean(lightbox && !lightbox.hidden);
+}
+
+function ignoreNextPop() {
+    backNavigation.ignoredPops += 1;
+    // popstateが届かなかったときに、次の本当の「戻る」まで無視し続けないようにする。
+    setTimeout(() => { backNavigation.ignoredPops = Math.max(0, backNavigation.ignoredPops - 1); }, 1000);
+}
+
+function pushOverlayHistory() {
+    if (backNavigation.overlayEntry) return;
+    try {
+        history.pushState({ ...(history.state || {}), kakeiboOverlay: true }, '');
+        backNavigation.overlayEntry = true;
+    } catch (_) { /* 履歴を使えない環境では「戻る」への対応だけ省く */ }
+}
+
+// すべて閉じたら、開くときに積んだ履歴を取り除く。続けて別のシートを開く場合（詳細→品目など）は使い回す。
+function releaseOverlayHistory() {
+    setTimeout(() => {
+        if (!backNavigation.overlayEntry || overlayStack.length || lightboxIsOpen()) return;
+        backNavigation.overlayEntry = false;
+        ignoreNextPop();
+        history.back();
+    }, 0);
+}
+
+window.addEventListener('popstate', () => {
+    if (backNavigation.ignoredPops > 0) {
+        backNavigation.ignoredPops -= 1;
         return;
     }
-    closeOverlay(top);
+    // タブの移動はURLの#が変わるので hashchange で処理する。
+    if (!backNavigation.overlayEntry) return;
+    backNavigation.overlayEntry = false;
+    if (lightboxIsOpen()) window.KakeiboUpload?.closeLightbox?.();
+    else requestCloseTopOverlay();
+    // 確認ダイアログの下のシートなど、まだ開いているものがあれば次の「戻る」に備える。
+    if (overlayStack.length || lightboxIsOpen()) pushOverlayHistory();
 });
+
+// ===== 確認ダイアログ（ブラウザ標準の confirm の代わり） =====
+function confirmDialog({ title, message = '', confirmLabel = 'OK', cancelLabel = 'キャンセル', danger = false } = {}) {
+    const overlay = document.getElementById('confirm-dialog');
+    if (!overlay) return Promise.resolve(window.confirm([title, message].filter(Boolean).join('\n\n')));
+    const okButton = document.getElementById('confirm-dialog-ok');
+    const cancelButton = document.getElementById('confirm-dialog-cancel');
+    const messageEl = document.getElementById('confirm-dialog-message');
+    document.getElementById('confirm-dialog-title').textContent = title;
+    messageEl.textContent = message;
+    messageEl.hidden = !message;
+    okButton.textContent = confirmLabel;
+    okButton.className = `btn ${danger ? 'btn-danger-solid' : 'btn-primary'}`;
+    cancelButton.textContent = cancelLabel;
+    return new Promise(resolve => {
+        let settled = false;
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            okButton.removeEventListener('click', onConfirm);
+            cancelButton.removeEventListener('click', onCancel);
+            overlay.removeEventListener('click', onBackdrop);
+            resolve(value);
+        };
+        const onConfirm = () => {
+            closeOverlay(overlay, { silent: true });
+            finish(true);
+        };
+        const onCancel = () => closeOverlay(overlay);
+        const onBackdrop = event => { if (event.target === overlay) onCancel(); };
+        okButton.addEventListener('click', onConfirm);
+        cancelButton.addEventListener('click', onCancel);
+        overlay.addEventListener('click', onBackdrop);
+        // 削除などの取り消せない操作では、うっかり決定しないよう「キャンセル」に焦点を置く。
+        openOverlay(overlay, { onClose: () => finish(false), focus: danger ? '#confirm-dialog-cancel' : '#confirm-dialog-ok' });
+    });
+}
+window.KakeiboConfirm = confirmDialog;
 
 // ===== ページ切り替え =====
 function pageFromHash() {
     const hash = window.location.hash.replace('#', '');
     const found = Object.entries(PAGE_META).find(([, meta]) => meta.hash === hash);
     return found ? found[0] : null;
+}
+
+// ホームから別のタブへ移るときだけ履歴を1つ積み、「戻る」でホームへ戻れるようにする。
+// タブ同士の移動は置き換えにして、「戻る」を何回も押さないとアプリを閉じられない状態を避ける。
+function updatePageHash(page) {
+    const url = `#${PAGE_META[page].hash}`;
+    if (window.location.hash === url) return;
+    const state = history.state || {};
+    try {
+        if (backNavigation.overlayEntry || state.kakeiboOverlay) {
+            history.replaceState(state, '', url);
+        } else if (state.kakeiboTab && page === 'dashboard') {
+            ignoreNextPop();
+            history.back();
+        } else if (!state.kakeiboTab && page !== 'dashboard' && pageFromHash() === 'dashboard') {
+            history.pushState({ kakeiboTab: true }, '', url);
+        } else {
+            history.replaceState(state, '', url);
+        }
+    } catch (_) {
+        window.location.hash = url;
+    }
 }
 
 function navigateTo(page, { updateHash = true, scrollTop = false } = {}) {
@@ -468,9 +854,7 @@ function navigateTo(page, { updateHash = true, scrollTop = false } = {}) {
     document.getElementById('page-subtitle').textContent = householdLabel() || '家計簿';
     document.getElementById('month-selector').hidden = !meta.month;
     document.title = `${meta.title} · 家計簿`;
-    if (updateHash && window.location.hash !== `#${meta.hash}`) {
-        history.replaceState(null, '', `#${meta.hash}`);
-    }
+    if (updateHash) updatePageHash(page);
     if (changed || scrollTop) window.scrollTo({ top: 0 });
 
     if (page === 'dashboard') renderDashboard();
@@ -479,30 +863,221 @@ function navigateTo(page, { updateHash = true, scrollTop = false } = {}) {
     if (page === 'settings') renderSettings();
 }
 
-// ===== 月の切り替え =====
-function updateMonthLabel() {
-    const label = document.getElementById('current-month');
-    if (!label) return;
-    label.textContent = formatMonthLabel(currentMonth);
-    const isCurrent = isSameMonth(currentMonth, new Date());
-    label.classList.toggle('is-current', isCurrent);
-    label.setAttribute('aria-label', isCurrent ? `${formatMonthLabel(currentMonth)}（今月）` : `${formatMonthLabel(currentMonth)}。押すと今月に戻ります`);
+// ===== 期間の切り替え（週・月・四半期・年・選択期間） =====
+function syncAnchorMonth() {
+    const period = getActivePeriod();
+    currentMonth = startOfMonth(period.unit === 'custom' ? period.end : period.start);
 }
 
-function setMonth(date) {
-    currentMonth = startOfMonth(date);
+function updateMonthLabel() {
+    const button = document.getElementById('current-month');
+    const textEl = document.getElementById('current-month-text');
+    const prevBtn = document.getElementById('prev-month');
+    const nextBtn = document.getElementById('next-month');
+    if (!button) return;
+    const period = getActivePeriod();
+    if (textEl) textEl.textContent = period.label;
+    else button.textContent = period.label;
+    button.classList.toggle('is-current', period.isCurrent);
+    button.setAttribute('aria-label', `表示期間：${period.fullLabel}。押すと期間の単位や範囲を変更できます`);
+    const unitStepLabels = {
+        week: ['前の週', '次の週'],
+        month: ['前の月', '次の月'],
+        quarter: ['前の四半期', '次の四半期'],
+        year: ['前の年', '次の年'],
+        custom: ['前の期間', '次の期間']
+    };
+    const [prevLabel, nextLabel] = unitStepLabels[period.unit] || unitStepLabels.month;
+    prevBtn?.setAttribute('aria-label', prevLabel);
+    nextBtn?.setAttribute('aria-label', nextLabel);
+    const hideStep = period.unit === 'custom' && period.preset === 'all';
+    if (prevBtn) prevBtn.disabled = hideStep;
+    if (nextBtn) nextBtn.disabled = hideStep;
+}
+
+function setPeriod(unit, { anchor = null, start = null, end = null, preset = '' } = {}) {
+    periodUnit = ['week', 'month', 'quarter', 'year', 'custom'].includes(unit) ? unit : 'month';
+    if (periodUnit === 'custom') {
+        const now = new Date();
+        customPeriodStart = startOfDay(start || customPeriodStart || startOfMonth(now));
+        customPeriodEnd = endOfDay(end || customPeriodEnd || now);
+        if (customPeriodStart > customPeriodEnd) {
+            const tmp = customPeriodStart;
+            customPeriodStart = startOfDay(customPeriodEnd);
+            customPeriodEnd = endOfDay(tmp);
+        }
+        customPeriodPreset = preset;
+        periodAnchor = startOfDay(customPeriodEnd);
+    } else {
+        customPeriodPreset = '';
+        if (anchor) periodAnchor = startOfDay(anchor);
+    }
+    syncAnchorMonth();
     updateMonthLabel();
     renderCurrentPage();
 }
 
+function setMonth(date) {
+    setPeriod('month', { anchor: startOfMonth(date) });
+}
+
+function ensureDateVisibleInPeriod(date) {
+    if (!isValidDate(date)) {
+        renderCurrentPage();
+        return;
+    }
+    const period = getActivePeriod();
+    if (isDateInPeriod(date, period)) {
+        renderCurrentPage();
+        return;
+    }
+    if (period.unit === 'custom') setMonth(date);
+    else setPeriod(period.unit, { anchor: date });
+}
+
+function stepPeriod(delta) {
+    const period = getActivePeriod();
+    if (period.unit === 'week') {
+        setPeriod('week', { anchor: new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() + delta * 7) });
+    } else if (period.unit === 'quarter') {
+        setPeriod('quarter', { anchor: new Date(period.start.getFullYear(), period.start.getMonth() + delta * 3, 1) });
+    } else if (period.unit === 'year') {
+        setPeriod('year', { anchor: new Date(period.start.getFullYear() + delta, 0, 1) });
+    } else if (period.unit === 'custom') {
+        if (period.preset === 'all') return;
+        const shift = delta * period.daysCount;
+        const nextStart = new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() + shift);
+        const nextEnd = new Date(period.end.getFullYear(), period.end.getMonth(), period.end.getDate() + shift);
+        setPeriod('custom', { start: nextStart, end: nextEnd, preset: '' });
+    } else {
+        setPeriod('month', { anchor: new Date(period.start.getFullYear(), period.start.getMonth() + delta, 1) });
+    }
+}
+
+function applyPeriodPreset(preset) {
+    const now = new Date();
+    if (preset === 'this-week') {
+        setPeriod('week', { anchor: now });
+    } else if (preset === 'this-month') {
+        setPeriod('month', { anchor: now });
+    } else if (preset === 'this-quarter') {
+        setPeriod('quarter', { anchor: now });
+    } else if (preset === 'this-year') {
+        setPeriod('year', { anchor: now });
+    } else if (preset === 'last-6m') {
+        setPeriod('custom', {
+            start: new Date(now.getFullYear(), now.getMonth() - 5, 1),
+            end: endOfMonth(now),
+            preset: 'last-6m'
+        });
+    } else if (preset === 'last-12m') {
+        setPeriod('custom', {
+            start: new Date(now.getFullYear(), now.getMonth() - 11, 1),
+            end: endOfMonth(now),
+            preset: 'last-12m'
+        });
+    } else if (preset === 'all') {
+        const dates = appData.receipts.map(r => parseDate(r.date)).filter(isValidDate).sort((a, b) => a - b);
+        const start = dates.length ? startOfMonth(dates[0]) : startOfMonth(now);
+        const latest = dates.length && dates[dates.length - 1] > now ? dates[dates.length - 1] : now;
+        setPeriod('custom', { start, end: endOfDay(latest), preset: 'all' });
+    }
+}
+
+function syncPeriodSheetUI() {
+    const period = getActivePeriod();
+    document.querySelectorAll('#period-unit-tabs [data-period-unit]').forEach(btn => {
+        const active = btn.dataset.periodUnit === period.unit;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    });
+    const activePreset = (() => {
+        if (period.unit === 'custom') return period.preset;
+        if (!period.isCurrent) return '';
+        return { week: 'this-week', month: 'this-month', quarter: 'this-quarter', year: 'this-year' }[period.unit] || '';
+    })();
+    document.querySelectorAll('#period-presets [data-period-preset]').forEach(chip => {
+        const active = chip.dataset.periodPreset === activePreset;
+        chip.classList.toggle('is-active', active);
+        chip.setAttribute('aria-pressed', String(active));
+    });
+    const startInput = document.getElementById('period-custom-start');
+    const endInput = document.getElementById('period-custom-end');
+    if (startInput) startInput.value = toInputDate(period.start);
+    if (endInput) endInput.value = toInputDate(period.end);
+    const err = document.getElementById('period-custom-error');
+    if (err) { err.hidden = true; err.textContent = ''; }
+}
+
+function openPeriodSheet() {
+    const sheet = document.getElementById('period-sheet');
+    if (!sheet) return;
+    syncPeriodSheetUI();
+    document.getElementById('current-month')?.setAttribute('aria-expanded', 'true');
+    openOverlay(sheet, {
+        onClose: () => document.getElementById('current-month')?.setAttribute('aria-expanded', 'false')
+    });
+}
+
+function closePeriodSheet() {
+    const sheet = document.getElementById('period-sheet');
+    if (sheet && !sheet.hidden) closeOverlay(sheet);
+}
+
 function initMonthSelector() {
-    document.getElementById('prev-month').addEventListener('click', () => {
-        setMonth(new Date(currentMonth.getFullYear(), currentMonth.getMonth() - 1, 1));
-    });
-    document.getElementById('next-month').addEventListener('click', () => {
-        setMonth(new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 1));
-    });
-    document.getElementById('current-month').addEventListener('click', () => setMonth(new Date()));
+    document.getElementById('prev-month').addEventListener('click', () => stepPeriod(-1));
+    document.getElementById('next-month').addEventListener('click', () => stepPeriod(1));
+    document.getElementById('current-month').addEventListener('click', openPeriodSheet);
+
+    const sheet = document.getElementById('period-sheet');
+    if (sheet) {
+        document.getElementById('period-sheet-close')?.addEventListener('click', closePeriodSheet);
+        sheet.addEventListener('click', event => {
+            if (event.target === sheet) closePeriodSheet();
+        });
+        document.getElementById('period-unit-tabs')?.addEventListener('click', event => {
+            const btn = event.target.closest('[data-period-unit]');
+            if (!btn) return;
+            const unit = btn.dataset.periodUnit;
+            if (unit === 'custom') {
+                document.querySelectorAll('#period-unit-tabs [data-period-unit]').forEach(other => {
+                    const active = other === btn;
+                    other.classList.toggle('is-active', active);
+                    other.setAttribute('aria-pressed', String(active));
+                });
+                document.getElementById('period-custom-start')?.focus();
+                return;
+            }
+            const current = getActivePeriod();
+            const anchor = current.isCurrent ? new Date() : current.end;
+            setPeriod(unit, { anchor });
+            closePeriodSheet();
+        });
+        document.getElementById('period-presets')?.addEventListener('click', event => {
+            const chip = event.target.closest('[data-period-preset]');
+            if (!chip) return;
+            applyPeriodPreset(chip.dataset.periodPreset);
+            closePeriodSheet();
+        });
+        document.getElementById('period-custom-form')?.addEventListener('submit', event => {
+            event.preventDefault();
+            const startRaw = document.getElementById('period-custom-start')?.value;
+            const endRaw = document.getElementById('period-custom-end')?.value;
+            const err = document.getElementById('period-custom-error');
+            const start = parseDate(startRaw);
+            const end = parseDate(endRaw);
+            if (!isValidDate(start) || !isValidDate(end)) {
+                if (err) { err.textContent = '開始日と終了日を入力してください。'; err.hidden = false; }
+                return;
+            }
+            if (startOfDay(start) > startOfDay(end)) {
+                if (err) { err.textContent = '開始日は終了日以前の日付にしてください。'; err.hidden = false; }
+                return;
+            }
+            setPeriod('custom', { start, end, preset: '' });
+            closePeriodSheet();
+        });
+    }
     updateMonthLabel();
 }
 
@@ -616,6 +1191,57 @@ function summarizeMonth(date = currentMonth, now = new Date()) {
     return { ...month, isCurrent, isFuture, spentEntries, scheduledEntries, spent, scheduled, totalDays, today };
 }
 
+function periodBudgetMultiplier(period) {
+    if (period.unit === 'month') return 1;
+    if (period.unit === 'quarter') return 3;
+    if (period.unit === 'year') return 12;
+    return 0;
+}
+
+function summarizePeriod(period = getActivePeriod(), now = new Date()) {
+    const data = getPeriodEntries(period);
+    const cutoff = period.isCurrent ? now : (period.isFuture ? new Date(period.start.getTime() - 1) : period.end);
+    const spentEntries = data.all.filter(entry => !entry.virtual || parseDate(entry.date) <= cutoff);
+    const scheduledEntries = data.virtual.filter(entry => parseDate(entry.date) > cutoff);
+    const spent = spentEntries.reduce((sum, entry) => sum + entryTotal(entry), 0);
+    const scheduled = scheduledEntries.reduce((sum, entry) => sum + entryTotal(entry), 0);
+    const totalDays = period.daysCount;
+    const today = period.isCurrent ? Math.min(totalDays, diffDaysInclusive(period.start, now)) : (period.isFuture ? 0 : totalDays);
+    return { ...data, period, isCurrent: period.isCurrent, isFuture: period.isFuture, spentEntries, scheduledEntries, spent, scheduled, totalDays, today };
+}
+
+function cumulativeBySpanDays(entries, start, totalDays, limitDay) {
+    const startMs = startOfDay(start).getTime();
+    const daily = new Array(totalDays).fill(0);
+    entries.forEach(entry => {
+        const d = parseDate(entry.date);
+        if (!isValidDate(d)) return;
+        const idx = Math.floor((startOfDay(d).getTime() - startMs) / 86400000);
+        if (idx >= 0 && idx < totalDays) daily[idx] += entryTotal(entry);
+    });
+    let running = 0;
+    return daily.map((value, index) => {
+        running += value;
+        return index < limitDay ? running : null;
+    });
+}
+
+function cumulativeBySpanMonths(entries, months, limitMonths) {
+    const byKey = new Map(months.map((m, idx) => [monthKey(m), idx]));
+    const monthly = new Array(months.length).fill(0);
+    entries.forEach(entry => {
+        const d = parseDate(entry.date);
+        if (!isValidDate(d)) return;
+        const idx = byKey.get(monthKey(d));
+        if (idx !== undefined) monthly[idx] += entryTotal(entry);
+    });
+    let running = 0;
+    return monthly.map((value, index) => {
+        running += value;
+        return index < limitMonths ? running : null;
+    });
+}
+
 function cumulativeByDay(entries, date, limitDay) {
     const totalDays = daysInMonth(date);
     const daily = new Array(totalDays).fill(0);
@@ -652,14 +1278,42 @@ function budgetPaceByDay(date, budget) {
     });
 }
 
+function renderHomeLoading() {
+    const hero = document.getElementById('home-hero');
+    hero.className = 'card hero-card';
+    hero.innerHTML = `
+        <div class="hero-main" aria-hidden="true">
+            <span class="skeleton skeleton-label"></span>
+            <span class="skeleton skeleton-value"></span>
+            <span class="skeleton skeleton-line"></span>
+        </div>
+        <div class="hero-meter" aria-hidden="true"><span class="skeleton skeleton-meter"></span></div>
+        <p class="visually-hidden" role="status">記録を読み込んでいます</p>`;
+    const pending = document.getElementById('home-pending');
+    pending.hidden = true;
+    pending.innerHTML = '';
+    destroyChart('pace');
+    document.getElementById('category-bars').innerHTML = skeletonRows(4, 'skeleton-bar');
+    document.getElementById('recent-entries').innerHTML = skeletonRows(3);
+    document.getElementById('home-categories').hidden = false;
+    document.getElementById('home-recent').hidden = false;
+    document.getElementById('home-pace').hidden = true;
+    document.getElementById('home-prices').hidden = true;
+}
+
 function renderDashboard() {
-    const summary = summarizeMonth();
+    if (isInitialLoading()) {
+        renderHomeLoading();
+        return;
+    }
+    const period = getActivePeriod();
+    const summary = summarizePeriod(period);
     const hasAnyData = appData.receipts.length > 0 || (window.KakeiboSettings?.get?.().recurring || []).length > 0;
     renderHero(summary, hasAnyData);
     renderPending(summary);
     renderCategoryBars(summary);
     renderPaceChart(summary);
-    renderPriceMoves();
+    renderPriceMoves(period);
     renderRecentEntries();
     // まだ何も記録がないときは、はじめにの案内だけを見せる。
     ['home-categories', 'home-pace', 'home-prices', 'home-recent'].forEach(id => {
@@ -669,8 +1323,12 @@ function renderDashboard() {
 
 function renderHero(summary, hasAnyData) {
     const hero = document.getElementById('home-hero');
-    const budget = window.KakeiboSettings.monthlyBudget();
-    const monthName = `${currentMonth.getMonth() + 1}月`;
+    const period = summary.period || getActivePeriod();
+    const budgetMul = periodBudgetMultiplier(period);
+    const monthlyBudget = window.KakeiboSettings.monthlyBudget();
+    const budget = budgetMul > 0 ? monthlyBudget * budgetMul : 0;
+    const isMonthUnit = period.unit === 'month';
+    const periodTitle = isMonthUnit ? `${period.start.getMonth() + 1}月` : period.label;
 
     if (!hasAnyData) {
         hero.className = 'card hero-card hero-welcome';
@@ -690,21 +1348,23 @@ function renderHero(summary, hasAnyData) {
     }
 
     hero.className = 'card hero-card';
-    const label = summary.isCurrent ? `${monthName}に使ったお金` : (summary.isFuture ? `${monthName}の予定` : `${monthName}の支出`);
+    const label = summary.isCurrent ? `${periodTitle}に使ったお金` : (summary.isFuture ? `${periodTitle}の予定` : `${periodTitle}の支出`);
     const mainValue = summary.isFuture ? summary.scheduled : summary.spent;
     const lines = [];
     let meter = '';
     let status = '';
 
-    // 前月の同じ日までとの比較
-    const previous = new Date(currentMonth.getFullYear(), currentMonth.getMonth() - 1, 1);
-    const prevEntries = getMonthEntries(previous).all;
-    if (summary.isCurrent || !summary.isFuture) {
-        const compareDay = summary.isCurrent ? Math.min(summary.today, daysInMonth(previous)) : daysInMonth(previous);
-        const prevCumulative = cumulativeByDay(prevEntries, previous, compareDay)[compareDay - 1] || 0;
+    // 直前の同期間（同じ経過日数まで）との比較
+    if (!(period.unit === 'custom' && period.preset === 'all') && (summary.isCurrent || !summary.isFuture)) {
+        const previous = getPreviousPeriod(period);
+        const prevEntries = getPeriodEntries(previous).all;
+        const compareDays = summary.isCurrent ? Math.min(summary.today, previous.daysCount) : previous.daysCount;
+        const prevCumulative = compareDays > 0
+            ? (cumulativeBySpanDays(prevEntries, previous.start, previous.daysCount, compareDays)[compareDays - 1] || 0)
+            : 0;
         if (prevCumulative > 0 || summary.spent > 0) {
             const diff = summary.spent - prevCumulative;
-            const basis = summary.isCurrent ? '先月の同じ日まで' : '先月';
+            const basis = summary.isCurrent ? `${previous.label}の同じ日まで` : previous.label;
             if (diff === 0) {
                 lines.push(`<span class="delta delta-flat">${basis}と同じ</span>`);
             } else {
@@ -719,13 +1379,15 @@ function renderHero(summary, hasAnyData) {
         const remaining = budget - committed;
         const ratio = Math.max(0, summary.spent / budget);
         const scheduledRatio = Math.max(0, summary.scheduled / budget);
-        const pace = budgetPaceByDay(currentMonth, budget);
-        const paceToday = summary.isCurrent ? (pace[summary.today - 1] || 0) : budget;
+        const paceToday = isMonthUnit
+            ? (budgetPaceByDay(period.start, budget)[summary.today - 1] || budget)
+            : (summary.isCurrent ? Math.round(budget * summary.today / summary.totalDays) : budget);
         let tone = 'ok';
         if (committed > budget) tone = 'over';
         else if (summary.isCurrent && summary.spent > paceToday * 1.05) tone = 'fast';
 
         const paceMarker = summary.isCurrent ? `<span class="meter-marker" style="--at:${Math.min(100, paceToday / budget * 100)}%" title="今日までの目安 ${formatCurrency(paceToday)}"></span>` : '';
+        const budgetLabel = budgetMul > 1 ? `予算（${budgetMul}か月分）` : '予算';
         meter = `
             <div class="meter meter-${tone}" role="img" aria-label="予算${formatCurrency(budget)}のうち${formatCurrency(summary.spent)}を使用">
                 <span class="meter-fill" style="width:${Math.min(100, ratio * 100)}%"></span>
@@ -736,7 +1398,7 @@ function renderHero(summary, hasAnyData) {
                 <span class="meter-legend"><span class="meter-key meter-key-used" aria-hidden="true"></span>使った ${formatCurrency(summary.spent)}</span>
                 ${summary.scheduled > 0 ? `<span class="meter-legend"><span class="meter-key meter-key-planned" aria-hidden="true"></span>固定費の予定 ${formatCurrency(summary.scheduled)}</span>` : ''}
                 ${summary.isCurrent ? '<span class="meter-legend"><span class="meter-key meter-key-pace" aria-hidden="true"></span>今日までの目安</span>' : ''}
-                <span class="meter-budget">予算 ${formatCurrency(budget)}</span>
+                <span class="meter-budget">${budgetLabel} ${formatCurrency(budget)}</span>
             </div>`;
 
         if (remaining >= 0) {
@@ -760,15 +1422,23 @@ function renderHero(summary, hasAnyData) {
                     <strong class="hero-stat-value">${formatCurrency(-remaining)}</strong>
                 </div>`;
         }
-        if (summary.isCurrent && summary.today >= 3 && summary.today < summary.totalDays) {
+        if (isMonthUnit && summary.isCurrent && summary.today >= 3 && summary.today < summary.totalDays) {
             const projected = projectMonthEnd(summary);
             const over = projected > budget;
             lines.push(`<span class="hero-note${over ? ' hero-note-warning' : ''}">${icon('chart')}このペースだと月末は${formatCurrency(projected)}（予算${over ? `を${formatCurrency(projected - budget)}超える見込み` : '内の見込み'}）</span>`);
         }
         if (tone === 'fast') lines.push(`<span class="hero-note hero-note-warning">${icon('alert')}今日までの目安より${formatCurrency(summary.spent - paceToday)}多く使っています</span>`);
         else if (tone === 'ok' && summary.isCurrent && summary.spent > 0) lines.push(`<span class="hero-note">${icon('check')}予算どおりのペースです</span>`);
-    } else {
+    } else if (budgetMul > 0) {
         status = `<button type="button" class="btn btn-secondary btn-sm" data-open-settings="budget">${icon('target')}<span>予算を決めると残りが分かります</span></button>`;
+    } else {
+        const activeDays = Math.max(1, summary.today || summary.totalDays);
+        status = `
+            <div class="hero-stat">
+                <span class="hero-stat-label">1日あたり平均</span>
+                <strong class="hero-stat-value">${formatCurrency(Math.round(summary.spent / activeDays))}</strong>
+                <span class="hero-stat-note">${summary.spentEntries.length}件 · ${activeDays}日間</span>
+            </div>`;
     }
 
     if (summary.scheduled > 0 && !summary.isFuture) {
@@ -814,6 +1484,8 @@ function renderPending(summary) {
 
 function renderCategoryBars(summary) {
     const container = document.getElementById('category-bars');
+    const period = summary.period || getActivePeriod();
+    const budgetMul = periodBudgetMultiplier(period);
     const settings = window.KakeiboSettings.get();
     const spentByCategory = {};
     summary.spentEntries.forEach(entry => {
@@ -822,7 +1494,11 @@ function renderCategoryBars(summary) {
         });
     });
     const known = new Set(settings.categories.map(category => category.name));
-    const rows = settings.categories.map(category => ({ ...category, spent: spentByCategory[category.name] || 0 }));
+    const rows = settings.categories.map(category => ({
+        ...category,
+        budget: budgetMul > 0 ? (category.budget || 0) * budgetMul : 0,
+        spent: spentByCategory[category.name] || 0
+    }));
     Object.entries(spentByCategory).forEach(([name, spent]) => {
         if (!known.has(name)) rows.push({ name, color: 'gray', budget: 0, spent, unknown: true });
     });
@@ -831,7 +1507,7 @@ function renderCategoryBars(summary) {
     if (!visible.length) {
         container.innerHTML = emptyState({
             iconName: 'tag',
-            title: `${currentMonth.getMonth() + 1}月の記録はまだありません`,
+            title: `${period.label}の記録はまだありません`,
             description: 'レシートを読み取るか手入力すると、カテゴリごとの支出が表示されます。',
             action: recordActionButton('記録する')
         });
@@ -874,21 +1550,70 @@ function renderPaceChart(summary) {
     destroyChart('pace');
     if (typeof Chart === 'undefined' || !canvas) return;
 
+    const period = summary.period || getActivePeriod();
     const theme = chartTheme();
-    const totalDays = summary.totalDays;
-    const labels = Array.from({ length: totalDays }, (_, index) => `${index + 1}日`);
-    const limit = summary.isCurrent ? summary.today : (summary.isFuture ? 0 : totalDays);
-    const current = cumulativeByDay(summary.spentEntries, currentMonth, limit);
-    const previousMonth = new Date(currentMonth.getFullYear(), currentMonth.getMonth() - 1, 1);
-    const prevDays = daysInMonth(previousMonth);
-    const previousRaw = cumulativeByDay(getMonthEntries(previousMonth).all, previousMonth, prevDays);
-    const previous = labels.map((_, index) => index < prevDays ? previousRaw[index] : null);
-    const budget = window.KakeiboSettings.monthlyBudget();
-    const pace = budgetPaceByDay(currentMonth, budget);
+    const isMonthUnit = period.unit === 'month';
+    const byMonths = !isMonthUnit && period.daysCount > 45;
+    const hideCompare = period.unit === 'custom' && period.preset === 'all';
+    const previousPeriod = hideCompare ? null : getPreviousPeriod(period);
 
+    let labels;
+    let current;
+    let previous = null;
+    let pace = [];
+    let limit;
+    let tooltipTitle;
+    let tickFilter = null;
+
+    if (isMonthUnit) {
+        const totalDays = summary.totalDays;
+        labels = Array.from({ length: totalDays }, (_, index) => `${index + 1}日`);
+        limit = summary.isCurrent ? summary.today : (summary.isFuture ? 0 : totalDays);
+        current = cumulativeByDay(summary.spentEntries, period.start, limit);
+        const prevDays = daysInMonth(previousPeriod.start);
+        const previousRaw = cumulativeByDay(getMonthEntries(previousPeriod.start).all, previousPeriod.start, prevDays);
+        previous = labels.map((_, index) => index < prevDays ? previousRaw[index] : null);
+        const budget = window.KakeiboSettings.monthlyBudget();
+        pace = budgetPaceByDay(period.start, budget);
+        tooltipTitle = items => items.length ? `${items[0].dataIndex + 1}日まで` : '';
+        tickFilter = (value, index) => ([0, 9, 19, totalDays - 1].includes(index) ? labels[index] : '');
+        caption.textContent = summary.isCurrent ? `${summary.today}日時点の累計` : '月初からの累計';
+    } else if (!byMonths) {
+        const totalDays = period.daysCount;
+        labels = Array.from({ length: totalDays }, (_, index) => {
+            const d = new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() + index);
+            return period.unit === 'week' ? `${d.getMonth() + 1}/${d.getDate()}(${WEEKDAYS[d.getDay()]})` : `${d.getMonth() + 1}/${d.getDate()}`;
+        });
+        limit = summary.isCurrent ? summary.today : (summary.isFuture ? 0 : totalDays);
+        current = cumulativeBySpanDays(summary.spentEntries, period.start, totalDays, limit);
+        if (previousPeriod) {
+            previous = cumulativeBySpanDays(getPeriodEntries(previousPeriod).all, previousPeriod.start, totalDays, totalDays);
+        }
+        tooltipTitle = items => items.length ? `${labels[items[0].dataIndex]}まで` : '';
+        caption.textContent = summary.isCurrent ? `${summary.today}日目時点の累計` : '期間内の累計';
+    } else {
+        const months = period.months;
+        const nowMonth = startOfMonth(new Date());
+        labels = months.map((m, idx) => (idx === 0 || m.getMonth() === 0) ? `${m.getFullYear() % 100}年${m.getMonth() + 1}月` : `${m.getMonth() + 1}月`);
+        limit = period.isFuture ? 0 : months.filter(m => m <= nowMonth).length;
+        current = cumulativeBySpanMonths(summary.spentEntries, months, limit);
+        if (previousPeriod && previousPeriod.months.length === months.length) {
+            previous = cumulativeBySpanMonths(getPeriodEntries(previousPeriod).all, previousPeriod.months, previousPeriod.months.length);
+        }
+        const budgetMul = periodBudgetMultiplier(period);
+        const monthlyBudget = window.KakeiboSettings.monthlyBudget();
+        if (budgetMul > 0 && monthlyBudget > 0) {
+            pace = months.map((_, index) => monthlyBudget * (index + 1));
+        }
+        tooltipTitle = items => items.length ? `${formatMonthLabel(months[items[0].dataIndex])}まで` : '';
+        caption.textContent = '期間内の月別累計';
+    }
+
+    const currentSeriesLabel = isMonthUnit ? `${period.start.getMonth() + 1}月` : period.label;
+    const prevSeriesLabel = previousPeriod ? (isMonthUnit ? `${previousPeriod.start.getMonth() + 1}月` : previousPeriod.label) : '';
     const datasets = [
         {
-            label: `${currentMonth.getMonth() + 1}月`,
+            label: currentSeriesLabel,
             data: current,
             borderColor: theme.accent,
             backgroundColor: theme.accent,
@@ -900,9 +1625,14 @@ function renderPaceChart(summary) {
             tension: 0,
             spanGaps: false,
             order: 1
-        },
-        {
-            label: `${previousMonth.getMonth() + 1}月`,
+        }
+    ];
+    const legendEntries = [
+        { label: `${currentSeriesLabel}（表示中）`, color: theme.accent, shape: 'line' }
+    ];
+    if (previous) {
+        datasets.push({
+            label: prevSeriesLabel,
             data: previous,
             borderColor: theme.muted,
             backgroundColor: theme.muted,
@@ -911,12 +1641,9 @@ function renderPaceChart(summary) {
             pointHoverRadius: 4,
             tension: 0,
             order: 2
-        }
-    ];
-    const legendEntries = [
-        { label: `${currentMonth.getMonth() + 1}月（表示中）`, color: theme.accent, shape: 'line' },
-        { label: `${previousMonth.getMonth() + 1}月`, color: theme.muted, shape: 'line' }
-    ];
+        });
+        legendEntries.push({ label: prevSeriesLabel, color: theme.muted, shape: 'line' });
+    }
     if (pace.length) {
         datasets.push({
             label: '予算の目安',
@@ -932,7 +1659,6 @@ function renderPaceChart(summary) {
         legendEntries.push({ label: '予算の目安', color: cssVar('--warning'), shape: 'thin' });
     }
     renderLegend(legend, legendEntries);
-    caption.textContent = summary.isCurrent ? `${summary.today}日時点の累計` : '月初からの累計';
 
     charts.pace = new Chart(canvas, {
         type: 'line',
@@ -948,7 +1674,7 @@ function renderPaceChart(summary) {
                 tooltip: {
                     ...baseTooltip(theme),
                     callbacks: {
-                        title: items => items.length ? `${items[0].dataIndex + 1}日まで` : '',
+                        title: tooltipTitle,
                         label: item => item.parsed.y === null ? null : ` ${item.dataset.label}  ${formatCurrency(item.parsed.y)}`
                     },
                     filter: item => item.parsed.y !== null
@@ -958,12 +1684,9 @@ function renderPaceChart(summary) {
                 x: {
                     grid: { display: false },
                     border: { color: theme.axis },
-                    ticks: {
-                        color: theme.muted,
-                        maxRotation: 0,
-                        autoSkip: false,
-                        callback: (value, index) => ([0, 9, 19, totalDays - 1].includes(index) ? labels[index] : '')
-                    }
+                    ticks: tickFilter
+                        ? { color: theme.muted, maxRotation: 0, autoSkip: false, callback: tickFilter }
+                        : { color: theme.muted, maxRotation: 0, autoSkip: true, maxTicksLimit: 7 }
                 },
                 y: {
                     beginAtZero: true,
@@ -1043,11 +1766,11 @@ function priceMoveRow(item) {
         </button>`;
 }
 
-function renderPriceMoves() {
+function renderPriceMoves(period = getActivePeriod()) {
     const container = document.getElementById('price-moves');
-    const monthEnd = new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 0, 23, 59);
-    const since = new Date(monthEnd.getTime() - 75 * 24 * 60 * 60 * 1000);
-    const relevant = appData.receipts.filter(receipt => parseDate(receipt.date) <= monthEnd);
+    const periodEnd = period.end;
+    const since = new Date(periodEnd.getTime() - 75 * 24 * 60 * 60 * 1000);
+    const relevant = appData.receipts.filter(receipt => parseDate(receipt.date) <= periodEnd);
     const moves = significantMoves(buildItemIndex(relevant), { since })
         .sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
         .slice(0, 4);
@@ -1122,19 +1845,289 @@ function fillCategorySelect(select, { includeUnknown = [] } = {}) {
     select.value = names.includes(previous) ? previous : 'all';
 }
 
+// 実際の記録に、今日までに自動計上された固定費を加えたもの。全期間の検索やCSVで画面の合計とそろえる。
+function entriesThroughToday(now = new Date()) {
+    const recurring = window.KakeiboSettings?.get?.().recurring || [];
+    const starts = [
+        ...appData.receipts.map(receipt => parseDate(receipt.date)).filter(isValidDate).map(date => date.getTime()),
+        ...recurring.map(expense => {
+            const [year, month] = String(expense.start_month).split('-').map(Number);
+            return new Date(year, month - 1, 1).getTime();
+        }).filter(Number.isFinite)
+    ];
+    if (!starts.length) return [...appData.receipts];
+    const virtual = [];
+    let month = startOfMonth(new Date(starts.reduce((min, value) => Math.min(min, value), Infinity)));
+    while (month <= now) {
+        virtual.push(...getMonthEntries(month).virtual.filter(entry => parseDate(entry.date) <= now));
+        month = new Date(month.getFullYear(), month.getMonth() + 1, 1);
+    }
+    return [...appData.receipts, ...virtual];
+}
+
+function historyDayLabel(date) {
+    const label = formatMonthDay(date, { weekday: true });
+    return date.getFullYear() === new Date().getFullYear() ? label : `${date.getFullYear()}年${label}`;
+}
+
+// ===== レシート画像キャッシュ & 同時読み込み制御 =====
+function receiptImageCacheKey(objectName, { thumb = false } = {}) {
+    const householdId = window.KakeiboAuth?.getHouseholdId?.() || 'local';
+    return `${householdId}:${objectName}:${thumb ? 'thumb' : 'full'}`;
+}
+
+function getCachedReceiptImageUrl(objectName, { thumb = false } = {}) {
+    if (!objectName) return '';
+    return receiptImageCache.get(receiptImageCacheKey(objectName, { thumb }))?.objectUrl || '';
+}
+
+function evictReceiptImageCache(objectName) {
+    if (!objectName) return;
+    [true, false].forEach(thumb => {
+        const key = receiptImageCacheKey(objectName, { thumb });
+        const entry = receiptImageCache.get(key);
+        if (entry?.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+        receiptImageCache.delete(key);
+    });
+}
+
+function pumpImageFetchQueue() {
+    while (activeImageFetches < MAX_CONCURRENT_IMAGE_FETCHES && imageFetchQueue.length > 0) {
+        const task = imageFetchQueue.shift();
+        activeImageFetches += 1;
+        task().finally(() => {
+            activeImageFetches -= 1;
+            pumpImageFetchQueue();
+        });
+    }
+}
+
+function fetchReceiptImageUrl(receiptId, objectName, { thumb = false, priority = false } = {}) {
+    if (!receiptId || !objectName) return Promise.reject(new Error('レシート画像がありません。'));
+    const key = receiptImageCacheKey(objectName, { thumb });
+    const existing = receiptImageCache.get(key);
+    if (existing?.objectUrl) return Promise.resolve(existing.objectUrl);
+    if (existing?.promise) return existing.promise;
+
+    const generation = syncGeneration;
+    const promise = new Promise((resolve, reject) => {
+        const run = async () => {
+            try {
+                if (generation !== syncGeneration) throw new Error('家計簿が切り替わりました。');
+                const path = `/receipts/${encodeURIComponent(receiptId)}/image${thumb ? '?thumb=1' : ''}`;
+                const response = await window.KakeiboShared.request(path);
+                if (!response.ok) {
+                    const payload = await response.json().catch(() => ({}));
+                    throw new Error(payload.detail || 'レシート画像を読み込めませんでした。');
+                }
+                const blob = await response.blob();
+                if (generation !== syncGeneration) throw new Error('家計簿が切り替わりました。');
+                const objectUrl = URL.createObjectURL(blob);
+                receiptImageCache.set(key, { objectUrl });
+                resolve(objectUrl);
+            } catch (error) {
+                if (receiptImageCache.get(key)?.promise === promise) receiptImageCache.delete(key);
+                reject(error);
+            }
+        };
+        if (priority) imageFetchQueue.unshift(run);
+        else imageFetchQueue.push(run);
+        pumpImageFetchQueue();
+    });
+    receiptImageCache.set(key, { promise });
+    return promise;
+}
+
+function groupReceiptPhotos(entries) {
+    const map = new Map();
+    sortByDateDesc(entries).forEach(entry => {
+        const objectName = entry?.image_storage?.object_name;
+        if (!objectName) return;
+        if (!map.has(objectName)) {
+            map.set(objectName, {
+                objectName,
+                receipts: [],
+                primary: entry,
+                totalAmount: 0,
+                hasReview: false,
+                date: parseDate(entry.date)
+            });
+        }
+        const group = map.get(objectName);
+        group.receipts.push(entry);
+        group.totalAmount += entryTotal(entry);
+        if (entry.status === 'review') group.hasReview = true;
+    });
+    return [...map.values()];
+}
+
+function setHistoryView(view) {
+    historyView = view === 'images' ? 'images' : 'list';
+    document.querySelectorAll('[role="tab"][data-history-view]').forEach(button => {
+        const active = button.dataset.historyView === historyView;
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-selected', String(active));
+        button.tabIndex = active ? 0 : -1;
+    });
+    const filterRow = document.getElementById('receipt-filter');
+    if (filterRow) filterRow.hidden = historyView === 'images';
+}
+
+function loadGalleryCardImage(card, generation) {
+    if (!card || card.dataset.loaded === '1' || card.dataset.loading === '1') return;
+    const receiptId = card.dataset.photoReceiptId;
+    const objectName = card.dataset.photoObjectName;
+    if (!receiptId || !objectName) return;
+    const frame = card.querySelector('.receipt-photo-frame');
+    const img = frame?.querySelector('img');
+    const placeholder = frame?.querySelector('.receipt-photo-placeholder');
+    if (!frame || !img) return;
+
+    const cached = getCachedReceiptImageUrl(objectName, { thumb: true }) || getCachedReceiptImageUrl(objectName, { thumb: false });
+    if (cached) {
+        img.src = cached;
+        card.dataset.loaded = '1';
+        frame.classList.remove('is-loading', 'is-error');
+        frame.classList.add('is-loaded');
+        return;
+    }
+
+    card.dataset.loading = '1';
+    frame.classList.add('is-loading');
+    fetchReceiptImageUrl(receiptId, objectName, { thumb: true })
+        .then(url => {
+            if (generation !== galleryRenderGeneration || !card.isConnected) return;
+            img.src = url;
+            card.dataset.loaded = '1';
+            delete card.dataset.loading;
+            frame.classList.remove('is-loading', 'is-error');
+            frame.classList.add('is-loaded');
+        })
+        .catch(() => {
+            if (generation !== galleryRenderGeneration || !card.isConnected) return;
+            delete card.dataset.loading;
+            frame.classList.remove('is-loading');
+            frame.classList.add('is-error');
+            if (placeholder) placeholder.textContent = '画像を読み込めませんでした';
+        });
+}
+
+let currentPhotoGroups = [];
+
+function renderReceiptPhotoGallery(container, photoGroups, scopeHint, period, { hasAnyInPeriod, query }) {
+    galleryRenderGeneration += 1;
+    const generation = galleryRenderGeneration;
+    if (galleryObserver) {
+        galleryObserver.disconnect();
+        galleryObserver = null;
+    }
+    currentPhotoGroups = photoGroups;
+
+    if (!photoGroups.length) {
+        container.innerHTML = scopeHint + emptyState({
+            iconName: 'image',
+            title: hasAnyInPeriod || query ? '条件に合うレシート画像がありません' : `${period.label}のレシート画像はありません`,
+            description: query
+                ? (scopeHint ? '' : '検索語やカテゴリを変えてみてください。')
+                : 'レシートを撮影・読み取りして登録すると、ここに写真一覧として並びます。',
+            action: query ? '' : recordActionButton('レシートを読み取る')
+        });
+        return;
+    }
+
+    const cardsHtml = photoGroups.map((group, index) => {
+        const primary = group.primary;
+        const count = group.receipts.length;
+        const storeText = count > 1 ? `${primary.store} ほか${count - 1}件` : primary.store;
+        const dateText = isValidDate(group.date)
+            ? (group.date.getFullYear() === new Date().getFullYear()
+                ? `${group.date.getMonth() + 1}/${group.date.getDate()}`
+                : `${group.date.getFullYear()}/${group.date.getMonth() + 1}/${group.date.getDate()}`)
+            : '—';
+        const cached = getCachedReceiptImageUrl(group.objectName, { thumb: true }) || getCachedReceiptImageUrl(group.objectName, { thumb: false });
+        return `
+            <button type="button" class="receipt-photo-card"
+                data-photo-group-index="${index}"
+                data-photo-receipt-id="${escapeHtml(primary.id)}"
+                data-photo-object-name="${escapeHtml(group.objectName)}"
+                ${cached ? 'data-loaded="1"' : ''}
+                aria-label="${escapeHtml(storeText)} ${escapeHtml(dateText)} ${formatCurrency(group.totalAmount)}の詳細を開く">
+                <div class="receipt-photo-frame ${cached ? 'is-loaded' : 'is-loading'}">
+                    <img ${cached ? `src="${escapeHtml(cached)}"` : ''} alt="${escapeHtml(storeText)}のレシート画像" decoding="async">
+                    <span class="receipt-photo-placeholder" aria-hidden="true"></span>
+                    ${(group.hasReview || count > 1) ? `
+                    <div class="receipt-photo-badges">
+                        ${group.hasReview ? '<span class="receipt-photo-pill receipt-photo-pill-warn">要確認</span>' : '<span></span>'}
+                        ${count > 1 ? `<span class="receipt-photo-pill">${count}件</span>` : ''}
+                    </div>` : ''}
+                </div>
+                <div class="receipt-photo-meta">
+                    <span class="receipt-photo-store">${escapeHtml(storeText)}</span>
+                    <span class="receipt-photo-sub">
+                        <span>${escapeHtml(dateText)}</span>
+                        <span class="receipt-photo-amount">${formatCurrency(group.totalAmount)}</span>
+                    </span>
+                </div>
+            </button>`;
+    }).join('');
+
+    container.innerHTML = scopeHint + `<div class="receipt-photo-grid" id="receipt-photo-grid">${cardsHtml}</div>`;
+
+    const cards = [...container.querySelectorAll('.receipt-photo-card')];
+    if ('IntersectionObserver' in window) {
+        galleryObserver = new IntersectionObserver(entries => {
+            entries.forEach(entry => {
+                if (!entry.isIntersecting) return;
+                galleryObserver?.unobserve(entry.target);
+                loadGalleryCardImage(entry.target, generation);
+            });
+        }, { rootMargin: '240px 0px' });
+        cards.forEach(card => {
+            if (card.dataset.loaded === '1') return;
+            galleryObserver.observe(card);
+        });
+    } else {
+        cards.forEach(card => loadGalleryCardImage(card, generation));
+    }
+}
+
 function renderHistory() {
+    setHistoryView(historyView);
     const container = document.getElementById('receipts-container');
     const summaryEl = document.getElementById('history-summary');
-    const month = getMonthEntries(currentMonth);
+    const imageCountBadge = document.getElementById('history-image-count');
+    if (isInitialLoading()) {
+        summaryEl.innerHTML = '<span class="skeleton skeleton-total" aria-hidden="true"></span>';
+        container.innerHTML = loadingState();
+        if (imageCountBadge) imageCountBadge.hidden = true;
+        return;
+    }
+    const period = getActivePeriod();
+    const periodData = getPeriodEntries(period);
     const categoryFilter = document.getElementById('history-category-filter');
-    const usedCategories = [...new Set(month.all.flatMap(entry => (entry.items || []).map(item => item.category)))];
+    const query = document.getElementById('receipt-search').value.trim().toLowerCase();
+    const searchingAll = Boolean(query) && historyScope === 'all';
+    const pool = searchingAll ? entriesThroughToday() : periodData.all;
+    const usedCategories = [...new Set(pool.flatMap(entry => (entry.items || []).map(item => item.category)))];
     fillCategorySelect(categoryFilter, { includeUnknown: usedCategories });
 
-    const query = document.getElementById('receipt-search').value.trim().toLowerCase();
     const category = categoryFilter.value;
-    const filtered = sortByDateDesc(month.all).filter(entry => matchesHistoryFilter(entry, historyFilter)
-        && matchesSearch(entry, query)
-        && (category === 'all' || (entry.items || []).some(item => item.category === category)));
+    const matchesCommon = entry => matchesSearch(entry, query)
+        && (category === 'all' || (entry.items || []).some(item => item.category === category));
+    const activeFilter = historyView === 'images' ? (historyFilter === 'review' ? 'review' : 'all') : historyFilter;
+    const matches = entry => matchesHistoryFilter(entry, activeFilter) && matchesCommon(entry);
+    const filtered = sortByDateDesc(pool).filter(matches);
+
+    const imageCandidates = sortByDateDesc(pool).filter(entry =>
+        Boolean(entry.image_storage?.object_name)
+        && matchesCommon(entry)
+        && (historyFilter === 'review' && historyView === 'images' ? entry.status === 'review' : true)
+    );
+    const photoGroups = groupReceiptPhotos(imageCandidates);
+    if (imageCountBadge) {
+        imageCountBadge.textContent = String(photoGroups.length);
+        imageCountBadge.hidden = photoGroups.length === 0;
+    }
 
     // 絞り込み中のカテゴリだけの金額を合計する。
     const amountOf = entry => category === 'all'
@@ -1143,16 +2136,26 @@ function renderHistory() {
     const now = new Date();
     const upcoming = filtered.filter(entry => entry.virtual && parseDate(entry.date) > now).reverse();
     const past = filtered.filter(entry => !(entry.virtual && parseDate(entry.date) > now));
-    const total = past.reduce((sum, entry) => sum + amountOf(entry), 0);
+    const displayEntries = historyView === 'images' ? imageCandidates : past;
+    const total = displayEntries.reduce((sum, entry) => sum + amountOf(entry), 0);
     const upcomingTotal = upcoming.reduce((sum, entry) => sum + amountOf(entry), 0);
-    const reviewCount = month.actual.filter(entry => entry.status === 'review').length;
+    const reviewCount = periodData.actual.filter(entry => entry.status === 'review').length;
+    const isNarrowed = historyView === 'images'
+        ? (Boolean(query) || category !== 'all' || historyFilter === 'review')
+        : (filtered.length !== periodData.all.length);
+    const scopeLabel = searchingAll
+        ? 'すべての期間（検索結果）'
+        : `${period.fullLabel}${isNarrowed ? '（絞り込み中）' : ''}`;
+    const countNote = historyView === 'images'
+        ? `写真 ${photoGroups.length}枚（レシート ${imageCandidates.length}件）`
+        : `${past.length}件${upcoming.length ? `・このあと予定 ${formatCurrency(upcomingTotal)}` : ''}`;
     summaryEl.innerHTML = `
         <div class="history-total">
-            <span class="history-total-label">${escapeHtml(formatMonthLabel(currentMonth))}${filtered.length !== month.all.length ? '（絞り込み中）' : ''}</span>
+            <span class="history-total-label">${escapeHtml(scopeLabel)}</span>
             <strong>${formatCurrency(total)}</strong>
-            <span class="history-total-count">${past.length}件${upcoming.length ? `・このあと予定 ${formatCurrency(upcomingTotal)}` : ''}</span>
+            <span class="history-total-count">${escapeHtml(countNote)}</span>
         </div>
-        ${reviewCount ? `<button type="button" class="tag tag-warning tag-button" data-history-filter="review">${icon('alert')}要確認 ${reviewCount}件</button>` : ''}`;
+        ${reviewCount && !searchingAll ? `<button type="button" class="tag tag-warning tag-button" data-history-filter="${historyFilter === 'review' ? 'all' : 'review'}">${icon('alert')}要確認 ${reviewCount}件${historyFilter === 'review' ? '（絞り込み中）' : ''}</button>` : ''}`;
 
     document.querySelectorAll('#receipt-filter .chip').forEach(chip => {
         const active = chip.dataset.filter === historyFilter;
@@ -1160,17 +2163,47 @@ function renderHistory() {
         chip.setAttribute('aria-pressed', String(active));
     });
 
-    if (!month.all.length) {
+    // 検索語があるときは、ほかの期間の該当件数も知らせて全期間の表示へ切り替えられるようにする。
+    let scopeHint = '';
+    if (searchingAll) {
+        scopeHint = `<button type="button" class="scope-hint" data-history-scope="month">${icon('calendar')}<span>${escapeHtml(period.label)}だけの表示に戻す</span></button>`;
+    } else if (query) {
+        const others = entriesThroughToday().filter(entry => {
+            if (isDateInPeriod(parseDate(entry.date), period)) return false;
+            if (historyView === 'images') return Boolean(entry.image_storage?.object_name) && matchesCommon(entry);
+            return matches(entry);
+        }).length;
+        if (others) scopeHint = `<button type="button" class="scope-hint" data-history-scope="all">${icon('search')}<span>ほかの期間にも${others}件あります。すべての期間で表示する</span></button>`;
+    }
+
+    if (historyView === 'images') {
+        renderReceiptPhotoGallery(container, photoGroups, scopeHint, period, {
+            hasAnyInPeriod: periodData.all.length > 0,
+            query
+        });
+        return;
+    }
+
+    if (galleryObserver) {
+        galleryObserver.disconnect();
+        galleryObserver = null;
+    }
+
+    if (!searchingAll && !periodData.all.length && !query) {
         container.innerHTML = emptyState({
             iconName: 'calendar',
-            title: `${formatMonthLabel(currentMonth)}の記録はありません`,
-            description: appData.receipts.length ? '上の矢印で別の月を表示できます。' : 'レシートを読み取るか手入力すると、ここに並びます。',
+            title: `${period.label}の記録はありません`,
+            description: appData.receipts.length ? '上の期間ボタンや矢印で別の期間を表示できます。' : 'レシートを読み取るか手入力すると、ここに並びます。',
             action: recordActionButton('記録する')
         });
         return;
     }
     if (!filtered.length) {
-        container.innerHTML = emptyState({ iconName: 'search', title: '条件に合う記録がありません', description: '検索語や絞り込みを変えてみてください。' });
+        container.innerHTML = scopeHint + emptyState({
+            iconName: 'search',
+            title: '条件に合う記録がありません',
+            description: scopeHint ? '' : '検索語や絞り込みを変えてみてください。'
+        });
         return;
     }
 
@@ -1189,15 +2222,15 @@ function renderHistory() {
             <div class="entry-list">${upcoming.map(entry => entryRow(entry, { showDate: true })).join('')}</div>
         </section>` : '';
     // 今日の記録を先頭に出すため、このあとの予定は一番下にまとめる。
-    container.innerHTML = [...groups.entries()].map(([key, entries]) => {
+    container.innerHTML = scopeHint + [...groups.entries()].map(([key, entries]) => {
         const dayTotal = entries.reduce((sum, entry) => sum + amountOf(entry), 0);
         const [y, m, d] = key.split('-').map(Number);
         const date = new Date(y, m - 1, d);
         const isToday = dayKey(new Date()) === key;
         return `
-            <section class="day-group" aria-label="${escapeHtml(formatMonthDay(date, { weekday: true }))}">
+            <section class="day-group" data-day-key="${escapeHtml(key)}" aria-label="${escapeHtml(historyDayLabel(date))}">
                 <header class="day-header">
-                    <span class="day-label">${escapeHtml(formatMonthDay(date, { weekday: true }))}${isToday ? '<span class="tag tag-accent">今日</span>' : ''}</span>
+                    <span class="day-label">${escapeHtml(historyDayLabel(date))}${isToday ? '<span class="tag tag-accent">今日</span>' : ''}</span>
                     <span class="day-total">${formatCurrency(dayTotal)}</span>
                 </header>
                 <div class="entry-list">${entries.map(entry => entryRow(entry)).join('')}</div>
@@ -1206,8 +2239,26 @@ function renderHistory() {
 }
 
 function initHistoryControls() {
+    document.querySelectorAll('[role="tab"][data-history-view]').forEach(button => {
+        button.addEventListener('click', () => {
+            if (button.dataset.historyView === 'images' && historyFilter !== 'review') historyFilter = 'all';
+            setHistoryView(button.dataset.historyView);
+            renderHistory();
+        });
+        button.addEventListener('keydown', event => {
+            if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+            event.preventDefault();
+            const next = historyView === 'list' ? 'images' : 'list';
+            setHistoryView(next);
+            renderHistory();
+            document.querySelector(`[role="tab"][data-history-view="${next}"]`)?.focus();
+        });
+    });
+
     let searchTimer = 0;
-    document.getElementById('receipt-search').addEventListener('input', () => {
+    const search = document.getElementById('receipt-search');
+    search.addEventListener('input', () => {
+        if (!search.value.trim()) historyScope = 'month';
         clearTimeout(searchTimer);
         searchTimer = setTimeout(renderHistory, 120);
     });
@@ -1217,6 +2268,20 @@ function initHistoryControls() {
         if (!chip) return;
         historyFilter = chip.dataset.filter;
         renderHistory();
+    });
+    document.getElementById('receipts-container').addEventListener('click', event => {
+        const scope = event.target.closest('[data-history-scope]');
+        if (scope) {
+            historyScope = scope.dataset.historyScope === 'all' ? 'all' : 'month';
+            renderHistory();
+            window.scrollTo({ top: 0 });
+            return;
+        }
+        const photoCard = event.target.closest('[data-photo-group-index]');
+        if (photoCard) {
+            const group = currentPhotoGroups[Number(photoCard.dataset.photoGroupIndex)];
+            if (group?.primary) openEntryDetails(group.primary, { photoGroup: group.receipts });
+        }
     });
 }
 
@@ -1233,9 +2298,12 @@ function findEntry(id) {
 }
 
 // ===== 詳細シート =====
+let detailImageRequestId = 0;
+
 function closeDetailModal() {
     const modal = document.getElementById('detail-modal');
     if (!modal) return;
+    detailImageRequestId += 1;
     closeOverlay(modal);
     if (detailImageObjectUrl) {
         URL.revokeObjectURL(detailImageObjectUrl);
@@ -1250,6 +2318,7 @@ function showDetailModal(title, bodyHtml, onOpen, actions = null) {
     const bodyEl = document.getElementById('detail-modal-body');
     const footer = document.getElementById('detail-modal-footer');
     if (!modal || !titleEl || !bodyEl) return;
+    detailImageRequestId += 1;
     if (detailImageObjectUrl) {
         URL.revokeObjectURL(detailImageObjectUrl);
         detailImageObjectUrl = '';
@@ -1259,12 +2328,11 @@ function showDetailModal(title, bodyHtml, onOpen, actions = null) {
     bodyEl.scrollTop = 0;
     const buttons = actions || [{ label: '閉じる', variant: 'secondary', close: true }];
     footer.innerHTML = buttons.map((action, index) => `
-        <button type="button" class="btn btn-${action.variant || 'secondary'}${action.variant === 'danger' ? ' btn-push' : ''}" data-detail-action="${index}" ${action.form ? `form="${escapeHtml(action.form)}" type="submit"` : ''}>
+        <button type="button" class="btn btn-${action.variant || 'secondary'}${action.variant === 'danger' ? ' btn-push' : ''}" data-detail-action="${index}">
             ${action.icon ? icon(action.icon) : ''}<span>${escapeHtml(action.label)}</span>
         </button>`).join('');
     footer.querySelectorAll('[data-detail-action]').forEach(button => {
         const action = buttons[Number(button.dataset.detailAction)];
-        if (action.form) return;
         button.addEventListener('click', async () => {
             if (action.onClick) {
                 const result = await action.onClick(button);
@@ -1291,31 +2359,56 @@ async function loadReceiptImage(receipt, body) {
     if (!holder) return;
     const loading = holder.querySelector('[data-receipt-image-loading]');
     const image = holder.querySelector('img');
+    const objectName = receipt?.image_storage?.object_name || '';
+    const requestId = ++detailImageRequestId;
+
+    // すでにキャッシュがあれば即表示（サムネイルだけある場合は先に表示しつつ高画質へ差し替え）
+    const cachedFull = getCachedReceiptImageUrl(objectName, { thumb: false });
+    if (cachedFull) {
+        image.src = cachedFull;
+        image.hidden = false;
+        loading.hidden = true;
+        return;
+    }
+    const cachedThumb = getCachedReceiptImageUrl(objectName, { thumb: true });
+    if (cachedThumb) {
+        image.src = cachedThumb;
+        image.hidden = false;
+        loading.hidden = true;
+    }
+
     try {
-        const response = await window.KakeiboShared.request(`/receipts/${encodeURIComponent(receipt.id)}/image`);
-        if (!response.ok) {
-            const payload = await response.json().catch(() => ({}));
-            throw new Error(payload.detail || 'レシート画像を読み込めませんでした。');
-        }
-        const blob = await response.blob();
-        if (detailImageObjectUrl) URL.revokeObjectURL(detailImageObjectUrl);
-        detailImageObjectUrl = URL.createObjectURL(blob);
-        image.src = detailImageObjectUrl;
+        const url = await fetchReceiptImageUrl(receipt.id, objectName, { thumb: false, priority: true });
+        if (requestId !== detailImageRequestId || !holder.isConnected) return;
+        image.src = url;
         image.hidden = false;
         loading.hidden = true;
     } catch (error) {
-        loading.textContent = error instanceof Error ? error.message : 'レシート画像を読み込めませんでした。';
-        loading.classList.add('error');
+        if (requestId !== detailImageRequestId || !holder.isConnected) return;
+        if (!cachedThumb) {
+            loading.textContent = error instanceof Error ? error.message : 'レシート画像を読み込めませんでした。';
+            loading.classList.add('error');
+        }
     }
 }
 
 async function deleteEntry(entry) {
     const label = entry.store || '記録';
-    if (!window.confirm(`「${label}」${formatCurrency(entryTotal(entry))} の記録を削除します。家計簿のメンバー全員から見えなくなります。`)) return false;
+    const confirmed = await confirmDialog({
+        title: `「${label}」を削除しますか？`,
+        message: `${formatMonthDay(entry.date)}の${formatCurrency(entryTotal(entry))}の記録です。家計簿のメンバー全員の画面から消え、元に戻せません。`,
+        confirmLabel: '削除する',
+        danger: true
+    });
+    if (!confirmed) return false;
     try {
         await window.KakeiboShared.requestJson(`/receipts/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+        const objectName = entry.image_storage?.object_name || '';
         const index = appData.receipts.findIndex(item => String(item.id) === String(entry.id));
         if (index >= 0) appData.receipts.splice(index, 1);
+        if (objectName && !appData.receipts.some(item => item.image_storage?.object_name === objectName)) {
+            evictReceiptImageCache(objectName);
+        }
         lastSharedSyncAt = Date.now();
         updateStorageStatus();
         renderCurrentPage();
@@ -1327,7 +2420,7 @@ async function deleteEntry(entry) {
     }
 }
 
-function openEntryDetails(entry) {
+function openEntryDetails(entry, { photoGroup = null } = {}) {
     if (!entry) return;
     const kind = entryKind(entry);
     if (kind === 'recurring') {
@@ -1336,7 +2429,28 @@ function openEntryDetails(entry) {
     }
     const items = entry.items || [];
     const totals = Object.entries(categoryTotals(entry)).sort((a, b) => b[1] - a[1]);
-    const hasImage = Boolean(entry.image_storage?.object_name);
+    const objectName = entry.image_storage?.object_name || '';
+    const hasImage = Boolean(objectName);
+    const groupList = (() => {
+        if (!hasImage) return [];
+        const source = Array.isArray(photoGroup) && photoGroup.length > 1
+            ? photoGroup.map(item => findEntry(item.id) || item).filter(Boolean)
+            : sortByDateDesc(appData.receipts.filter(item => item.image_storage?.object_name === objectName));
+        return source.length > 1 ? source : [];
+    })();
+    const switcherHtml = groupList.length > 1 ? `
+        <div class="photo-group-switcher" role="group" aria-label="この写真に紐づくレシートを切り替え">
+            <span class="photo-group-label">${icon('image')}この写真から読み取ったレシート（${groupList.length}件）</span>
+            <div class="photo-group-tabs">
+                ${groupList.map((sibling, idx) => {
+                    const active = String(sibling.id) === String(entry.id);
+                    return `<button type="button" class="photo-group-tab${active ? ' is-active' : ''}" data-photo-sibling-id="${escapeHtml(sibling.id)}" aria-pressed="${active}">
+                        <span>${idx + 1}. ${escapeHtml(sibling.store || '店名なし')}</span>
+                        <strong>${formatCurrency(entryTotal(sibling))}</strong>
+                    </button>`;
+                }).join('')}
+            </div>
+        </div>` : '';
     const meta = [
         ['日時', escapeHtml(formatMonthDay(entry.date, { weekday: true })) + (kind === 'receipt' ? ` ${escapeHtml(timeOf(entry.date))}` : '')],
         ['種類', kind === 'manual' ? '手入力' : 'レシート'],
@@ -1346,6 +2460,7 @@ function openEntryDetails(entry) {
     ].filter(Boolean);
 
     const body = `
+        ${switcherHtml}
         <div class="detail-hero">
             <p class="detail-hero-value">${formatCurrency(entryTotal(entry))}</p>
             <div class="detail-categories">${totals.map(([name, value]) => `<span class="tag">${categoryDot(name)}${escapeHtml(name)} ${formatCurrency(value)}</span>`).join('')}</div>
@@ -1385,6 +2500,14 @@ function openEntryDetails(entry) {
     ];
     showDetailModal(entry.store || '記録の詳細', body, element => {
         if (hasImage) loadReceiptImage(entry, element);
+        element.querySelectorAll('[data-photo-sibling-id]').forEach(button => {
+            button.addEventListener('click', () => {
+                const target = groupList.find(item => String(item.id) === String(button.dataset.photoSiblingId));
+                if (target && String(target.id) !== String(entry.id)) {
+                    openEntryDetails(target, { photoGroup: groupList });
+                }
+            });
+        });
         element.querySelectorAll('.item-link').forEach(button => {
             button.addEventListener('click', () => {
                 closeDetailModal();
@@ -1444,46 +2567,165 @@ function setAnalysisTab(tab) {
 
 function renderAnalysis() {
     setAnalysisTab(analysisTab);
+    if (isInitialLoading()) {
+        renderAnalysisLoading();
+        return;
+    }
     if (analysisTab === 'trend') renderTrendPanel();
     else renderItemsPanel();
 }
 
-function monthsEndingAt(date, count) {
-    return Array.from({ length: count }, (_, index) => new Date(date.getFullYear(), date.getMonth() - (count - 1 - index), 1));
+function renderAnalysisLoading() {
+    const tiles = Array.from({ length: 3 }, () => '<div class="stat-tile" aria-hidden="true"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-stat"></span></div>').join('');
+    document.getElementById('trend-stats').innerHTML = tiles;
+    document.getElementById('basket-stats').innerHTML = tiles;
+    destroyChart('monthly');
+    document.getElementById('monthly-legend').innerHTML = '';
+    document.getElementById('monthly-table').innerHTML = '';
+    document.getElementById('store-ranking').innerHTML = skeletonRows(3, 'skeleton-bar');
+    document.getElementById('items-container').innerHTML = loadingState();
+}
+
+function buildTrendBuckets(period, spentEntries) {
+    let bucketUnit = 'month';
+    let title = '月ごとの支出';
+    let columnLabel = '月';
+    const buckets = [];
+
+    if (period.unit === 'week' || period.unit === 'month' || (period.unit === 'custom' && period.daysCount <= 31)) {
+        bucketUnit = 'day';
+        title = '日ごとの支出';
+        columnLabel = '日付';
+        for (let i = 0; i < period.daysCount; i += 1) {
+            const d = new Date(period.start.getFullYear(), period.start.getMonth(), period.start.getDate() + i);
+            const label = period.unit === 'week'
+                ? `${d.getMonth() + 1}/${d.getDate()}(${WEEKDAYS[d.getDay()]})`
+                : (period.unit === 'month' ? `${d.getDate()}日` : `${d.getMonth() + 1}/${d.getDate()}`);
+            buckets.push({
+                key: dayKey(d),
+                label,
+                fullLabel: `${formatDate(d)}（${WEEKDAYS[d.getDay()]}）`,
+                date: d,
+                start: startOfDay(d),
+                end: endOfDay(d),
+                unit: 'day',
+                byCategory: {},
+                total: 0,
+                count: 0
+            });
+        }
+        const byDay = new Map(buckets.map(b => [b.key, b]));
+        spentEntries.forEach(entry => {
+            const d = parseDate(entry.date);
+            const bucket = isValidDate(d) ? byDay.get(dayKey(d)) : null;
+            if (!bucket) return;
+            bucket.count += 1;
+            Object.entries(categoryTotals(entry)).forEach(([name, value]) => {
+                bucket.byCategory[name] = (bucket.byCategory[name] || 0) + value;
+                bucket.total += value;
+            });
+        });
+    } else if (period.unit === 'custom' && period.daysCount <= 92) {
+        bucketUnit = 'week';
+        title = '週ごとの支出';
+        columnLabel = '週';
+        let cursor = startOfWeek(period.start);
+        while (cursor <= period.end) {
+            const wStart = cursor < period.start ? startOfDay(period.start) : startOfDay(cursor);
+            const wEndRaw = endOfWeek(cursor);
+            const wEnd = wEndRaw > period.end ? endOfDay(period.end) : wEndRaw;
+            buckets.push({
+                key: dayKey(wStart),
+                label: `${wStart.getMonth() + 1}/${wStart.getDate()}〜`,
+                fullLabel: `${formatDate(wStart)}〜${formatDate(wEnd)}`,
+                date: wStart,
+                start: wStart,
+                end: wEnd,
+                unit: 'week',
+                byCategory: {},
+                total: 0,
+                count: 0
+            });
+            cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 7);
+        }
+        spentEntries.forEach(entry => {
+            const d = parseDate(entry.date);
+            if (!isValidDate(d)) return;
+            const bucket = buckets.find(b => d >= b.start && d <= b.end);
+            if (!bucket) return;
+            bucket.count += 1;
+            Object.entries(categoryTotals(entry)).forEach(([name, value]) => {
+                bucket.byCategory[name] = (bucket.byCategory[name] || 0) + value;
+                bucket.total += value;
+            });
+        });
+    } else {
+        bucketUnit = 'month';
+        title = '月ごとの支出';
+        columnLabel = '月';
+        period.months.forEach((m, index) => {
+            const label = (m.getMonth() === 0 || index === 0)
+                ? `${m.getFullYear() % 100}年${m.getMonth() + 1}月`
+                : `${m.getMonth() + 1}月`;
+            buckets.push({
+                key: monthKey(m),
+                label,
+                fullLabel: formatMonthLabel(m),
+                date: m,
+                start: m,
+                end: endOfMonth(m),
+                unit: 'month',
+                byCategory: {},
+                total: 0,
+                count: 0
+            });
+        });
+        const byMonth = new Map(buckets.map(b => [b.key, b]));
+        spentEntries.forEach(entry => {
+            const d = parseDate(entry.date);
+            const bucket = isValidDate(d) ? byMonth.get(monthKey(d)) : null;
+            if (!bucket) return;
+            bucket.count += 1;
+            Object.entries(categoryTotals(entry)).forEach(([name, value]) => {
+                bucket.byCategory[name] = (bucket.byCategory[name] || 0) + value;
+                bucket.total += value;
+            });
+        });
+    }
+
+    return { bucketUnit, title, columnLabel, buckets };
 }
 
 // カテゴリは設定の並び順で色が固定。9番目以降と未登録のカテゴリは「その他」にまとめる。
-function chartCategories(monthData) {
+function chartCategories(buckets) {
     const settings = window.KakeiboSettings.categories();
     const used = new Set();
-    monthData.forEach(month => Object.keys(month.byCategory).forEach(name => used.add(name)));
+    buckets.forEach(bucket => Object.keys(bucket.byCategory).forEach(name => used.add(name)));
     const ordered = settings.filter(category => used.has(category.name) && category.name !== 'その他').slice(0, 8);
     const keep = new Set(ordered.map(category => category.name));
     return { ordered, keep };
 }
 
 function renderTrendPanel() {
-    const months = monthsEndingAt(currentMonth, trendRange);
-    const monthData = months.map(date => {
-        const entries = date > new Date() && !isSameMonth(date, new Date()) ? [] : summarizeMonth(date).spentEntries;
-        const byCategory = {};
-        entries.forEach(entry => Object.entries(categoryTotals(entry)).forEach(([name, value]) => {
-            byCategory[name] = (byCategory[name] || 0) + value;
-        }));
-        const total = Object.values(byCategory).reduce((sum, value) => sum + value, 0);
-        return { date, byCategory, total, count: entries.length };
-    });
-    const { ordered, keep } = chartCategories(monthData);
+    const period = getActivePeriod();
+    const summary = summarizePeriod(period);
+    const trend = buildTrendBuckets(period, summary.spentEntries);
+    const { ordered, keep } = chartCategories(trend.buckets);
     const series = [...ordered.map(category => ({ name: category.name, slot: category.color })), { name: 'その他', slot: 'gray' }];
-    const valueOf = (month, name) => name === 'その他'
-        ? Object.entries(month.byCategory).filter(([key]) => !keep.has(key)).reduce((sum, [, value]) => sum + value, 0)
-        : (month.byCategory[name] || 0);
-    const visibleSeries = series.filter(entry => monthData.some(month => valueOf(month, entry.name) > 0));
+    const valueOf = (bucket, name) => name === 'その他'
+        ? Object.entries(bucket.byCategory).filter(([key]) => !keep.has(key)).reduce((sum, [, value]) => sum + value, 0)
+        : (bucket.byCategory[name] || 0);
+    const visibleSeries = series.filter(entry => trend.buckets.some(bucket => valueOf(bucket, entry.name) > 0));
 
-    renderTrendStats(monthData);
-    renderMonthlyChart(monthData, visibleSeries, valueOf);
-    renderMonthlyTable(monthData, visibleSeries, valueOf);
-    renderStoreRanking();
+    const titleEl = document.getElementById('trend-chart-title');
+    const captionEl = document.getElementById('trend-chart-caption');
+    if (titleEl) titleEl.textContent = trend.title;
+    if (captionEl) captionEl.textContent = period.fullLabel;
+
+    renderTrendStats(period, summary, trend);
+    renderMonthlyChart(trend.buckets, visibleSeries, valueOf);
+    renderMonthlyTable(trend, visibleSeries, valueOf);
+    renderStoreRanking(period);
 }
 
 function projectMonthEnd(summary) {
@@ -1496,33 +2738,74 @@ function projectMonthEnd(summary) {
     return Math.round(summary.spent + summary.scheduled + perDay * daysLeft);
 }
 
-function renderTrendStats(monthData) {
+function renderTrendStats(period, summary, trend) {
     const container = document.getElementById('trend-stats');
-    const current = monthData[monthData.length - 1];
-    const past = monthData.slice(0, -1).filter(month => month.total > 0);
-    const average = past.length ? past.reduce((sum, month) => sum + month.total, 0) / past.length : 0;
-    const budget = window.KakeiboSettings.monthlyBudget();
-    const summary = summarizeMonth(current.date);
-    const monthName = `${current.date.getMonth() + 1}月`;
+    const monthlyBudget = window.KakeiboSettings.monthlyBudget();
+    const budgetMul = periodBudgetMultiplier(period);
+    const budget = budgetMul > 0 ? monthlyBudget * budgetMul : 0;
     const diffText = (value, base, noun) => value >= base ? `${noun}より${formatCurrency(value - base)}多い` : `${noun}より${formatCurrency(base - value)}少ない`;
-    let tiles;
-    if (summary.isCurrent && summary.today < summary.totalDays) {
+    const activeDays = Math.max(1, summary.today || summary.totalDays);
+    const dailyAvg = Math.round(summary.spent / activeDays);
+    const isAllPreset = period.unit === 'custom' && period.preset === 'all';
+    const prev = isAllPreset ? null : getPreviousPeriod(period);
+    const prevSummary = prev ? summarizePeriod(prev) : null;
+
+    const tile1 = {
+        label: summary.isCurrent ? `${period.label}の支出（今日まで）` : `${period.label}の支出`,
+        value: formatCurrency(summary.spent),
+        note: summary.spentEntries.length ? `${summary.spentEntries.length}件の記録` : '記録なし'
+    };
+
+    let tile2;
+    if (period.unit === 'month' && summary.isCurrent && summary.today < summary.totalDays) {
         const projected = projectMonthEnd(summary);
-        tiles = [
-            { label: `${monthName}の支出（今日まで）`, value: formatCurrency(current.total), note: `${summary.today}日目・${current.count}件の記録` },
-            { label: '月末の見込み', value: formatCurrency(projected), note: budget > 0 ? diffText(projected, budget, '予算') : '今日までのペースと固定費から計算' },
-            { label: `それまでの${past.length || ''}か月平均`, value: past.length ? formatCurrency(average) : '—', note: past.length ? diffText(projected, average, '見込みは平均') : 'データが増えると表示' }
-        ];
+        tile2 = {
+            label: '月末の見込み',
+            value: formatCurrency(projected),
+            note: budget > 0 ? diffText(projected, budget, '予算') : '今日までのペースと固定費から計算'
+        };
+    } else if (prevSummary && (prevSummary.spent > 0 || summary.spent > 0)) {
+        const diff = summary.spent - prevSummary.spent;
+        const pct = prevSummary.spent > 0 ? formatPercent(diff / prevSummary.spent) : '';
+        tile2 = {
+            label: `${prev.label}との比較`,
+            value: formatSignedCurrency(diff),
+            note: `${prev.label} ${formatCurrency(prevSummary.spent)}${pct ? `（${pct}）` : ''}`
+        };
     } else {
-        tiles = [
-            { label: `${monthName}の支出`, value: formatCurrency(current.total), note: current.count ? `${current.count}件の記録` : '記録なし' },
-            { label: `それまでの${past.length || ''}か月平均`, value: past.length ? formatCurrency(average) : '—', note: past.length && current.total ? diffText(current.total, average, '平均') : 'データが増えると表示' },
-            budget > 0
-                ? { label: '予算との差', value: formatCurrency(Math.abs(budget - current.total)), note: current.total > budget ? '予算オーバー' : '予算内' }
-                : { label: '予算', value: '未設定', note: '設定すると比較できます' }
-        ];
+        tile2 = {
+            label: '1日あたり平均',
+            value: formatCurrency(dailyAvg),
+            note: `${activeDays}日間の平均`
+        };
     }
-    container.innerHTML = tiles.map(tile => `
+
+    let tile3;
+    if (trend.bucketUnit === 'month' && trend.buckets.length > 1) {
+        const nonZeroMonths = trend.buckets.filter(b => b.total > 0);
+        const monthAvg = nonZeroMonths.length
+            ? Math.round(nonZeroMonths.reduce((sum, b) => sum + b.total, 0) / nonZeroMonths.length)
+            : 0;
+        tile3 = {
+            label: '1か月あたり平均',
+            value: nonZeroMonths.length ? formatCurrency(monthAvg) : '—',
+            note: nonZeroMonths.length ? `支出のあった ${nonZeroMonths.length}か月で計算` : 'データが増えると表示'
+        };
+    } else if (budget > 0) {
+        tile3 = {
+            label: '予算との差',
+            value: formatCurrency(Math.abs(budget - summary.spent)),
+            note: summary.spent > budget ? '予算オーバー' : `予算 ${formatCurrency(budget)} の範囲内`
+        };
+    } else {
+        tile3 = {
+            label: '1日あたり平均',
+            value: formatCurrency(dailyAvg),
+            note: `${activeDays}日間の平均`
+        };
+    }
+
+    container.innerHTML = [tile1, tile2, tile3].map(tile => `
         <div class="stat-tile">
             <span class="stat-label">${escapeHtml(tile.label)}</span>
             <strong class="stat-value">${tile.value}</strong>
@@ -1530,30 +2813,29 @@ function renderTrendStats(monthData) {
         </div>`).join('');
 }
 
-function renderMonthlyChart(monthData, series, valueOf) {
+function renderMonthlyChart(buckets, series, valueOf) {
     const canvas = document.getElementById('monthly-chart');
     destroyChart('monthly');
     if (typeof Chart === 'undefined' || !canvas) return;
     const theme = chartTheme();
-    const labels = monthData.map(month => (month.date.getMonth() === 0 || month === monthData[0])
-        ? `${month.date.getFullYear() % 100}年${month.date.getMonth() + 1}月` : `${month.date.getMonth() + 1}月`);
+    const labels = buckets.map(bucket => bucket.label);
     // 積み上げの一番上の要素だけ角を丸める。
-    const topIndex = monthData.map(month => {
+    const topIndex = buckets.map(bucket => {
         let top = -1;
-        series.forEach((entry, index) => { if (valueOf(month, entry.name) > 0) top = index; });
+        series.forEach((entry, index) => { if (valueOf(bucket, entry.name) > 0) top = index; });
         return top;
     });
     const datasets = series.map((entry, datasetIndex) => ({
         label: entry.name,
-        data: monthData.map(month => valueOf(month, entry.name)),
+        data: buckets.map(bucket => valueOf(bucket, entry.name)),
         backgroundColor: slotColor(entry.slot),
         hoverBackgroundColor: slotColor(entry.slot),
         borderColor: theme.surface,
         borderWidth: { top: 2, right: 0, bottom: 0, left: 0 },
         borderSkipped: false,
         borderRadius: context => (topIndex[context.dataIndex] === datasetIndex ? { topLeft: 4, topRight: 4, bottomLeft: 0, bottomRight: 0 } : 0),
-        maxBarThickness: 24,
-        categoryPercentage: 0.7,
+        maxBarThickness: buckets.length > 20 ? 14 : 24,
+        categoryPercentage: 0.72,
         barPercentage: 0.9
     }));
     renderLegend(document.getElementById('monthly-legend'), series.map(entry => ({ label: entry.name, color: slotColor(entry.slot), shape: 'rect' })));
@@ -1577,9 +2859,9 @@ function renderMonthlyChart(monthData, series, valueOf) {
                     itemSort: (a, b) => b.datasetIndex - a.datasetIndex,
                     filter: item => item.parsed.y > 0,
                     callbacks: {
-                        title: items => items.length ? formatMonthLabel(monthData[items[0].dataIndex].date) : '',
+                        title: items => items.length ? buckets[items[0].dataIndex].fullLabel : '',
                         label: item => ` ${item.dataset.label}  ${formatCurrency(item.parsed.y)}`,
-                        footer: items => items.length ? `合計 ${formatCurrency(monthData[items[0].dataIndex].total)}` : ''
+                        footer: items => items.length ? `合計 ${formatCurrency(buckets[items[0].dataIndex].total)}` : ''
                     },
                     footerFont: { family: theme.font, size: 12, weight: '600' },
                     footerColor: theme.tooltipInk
@@ -1587,7 +2869,21 @@ function renderMonthlyChart(monthData, series, valueOf) {
             },
             onClick: (event, elements) => {
                 if (!elements.length) return;
-                setMonth(monthData[elements[0].index].date);
+                const bucket = buckets[elements[0].index];
+                if (!bucket) return;
+                if (bucket.unit === 'month') {
+                    setMonth(bucket.date);
+                } else if (bucket.unit === 'week') {
+                    setPeriod('week', { anchor: bucket.start });
+                } else if (bucket.unit === 'day' && bucket.count > 0) {
+                    historyView = 'list';
+                    historyFilter = 'all';
+                    historyScope = 'month';
+                    navigateTo('receipts');
+                    requestAnimationFrame(() => {
+                        document.querySelector(`.day-group[data-day-key="${bucket.key}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    });
+                }
             },
             scales: {
                 x: { stacked: true, grid: { display: false }, border: { color: theme.axis }, ticks: { color: theme.muted, maxRotation: 0, autoSkip: true } },
@@ -1603,27 +2899,32 @@ function renderMonthlyChart(monthData, series, valueOf) {
     });
 }
 
-function renderMonthlyTable(monthData, series, valueOf) {
+function renderMonthlyTable(trend, series, valueOf) {
     const container = document.getElementById('monthly-table');
+    const rows = trend.buckets.slice().reverse().filter(bucket => trend.bucketUnit !== 'day' || bucket.total > 0);
+    if (!rows.length) {
+        container.innerHTML = '<p class="muted-copy">この期間の記録はまだありません。</p>';
+        return;
+    }
     container.innerHTML = `
         <table class="data-table">
-            <thead><tr><th scope="col">月</th>${series.map(entry => `<th scope="col" class="num">${escapeHtml(entry.name)}</th>`).join('')}<th scope="col" class="num">合計</th></tr></thead>
-            <tbody>${monthData.slice().reverse().map(month => `
+            <thead><tr><th scope="col">${escapeHtml(trend.columnLabel)}</th>${series.map(entry => `<th scope="col" class="num">${escapeHtml(entry.name)}</th>`).join('')}<th scope="col" class="num">合計</th></tr></thead>
+            <tbody>${rows.map(bucket => `
                 <tr>
-                    <th scope="row">${escapeHtml(formatMonthLabel(month.date))}</th>
-                    ${series.map(entry => `<td class="num">${formatCurrency(valueOf(month, entry.name))}</td>`).join('')}
-                    <td class="num"><strong>${formatCurrency(month.total)}</strong></td>
+                    <th scope="row">${escapeHtml(bucket.fullLabel)}</th>
+                    ${series.map(entry => `<td class="num">${formatCurrency(valueOf(bucket, entry.name))}</td>`).join('')}
+                    <td class="num"><strong>${formatCurrency(bucket.total)}</strong></td>
                 </tr>`).join('')}
             </tbody>
         </table>`;
 }
 
-function renderStoreRanking() {
+function renderStoreRanking(period = getActivePeriod()) {
     const container = document.getElementById('store-ranking');
     const caption = document.getElementById('store-caption');
-    caption.textContent = formatMonthLabel(currentMonth);
+    caption.textContent = period.fullLabel;
     const stores = new Map();
-    receiptsInMonth(currentMonth).forEach(entry => {
+    getPeriodEntries(period).actual.forEach(entry => {
         if (entryKind(entry) !== 'receipt') return;
         const name = entry.store || '店名なし';
         const current = stores.get(name) || { name, total: 0, visits: 0 };
@@ -1633,7 +2934,7 @@ function renderStoreRanking() {
     });
     const ranked = [...stores.values()].sort((a, b) => b.total - a.total).slice(0, 8);
     if (!ranked.length) {
-        container.innerHTML = '<p class="muted-copy">この月のレシートはまだありません。</p>';
+        container.innerHTML = '<p class="muted-copy">この期間のレシートはまだありません。</p>';
         return;
     }
     const max = ranked[0].total || 1;
@@ -1650,7 +2951,16 @@ function renderStoreRanking() {
 
 // ===== 品目と価格 =====
 function renderItemsPanel() {
-    const items = buildItemIndex();
+    const period = getActivePeriod();
+    const periodBtn = document.getElementById('items-scope-period-btn');
+    if (periodBtn) periodBtn.textContent = period.label;
+    document.querySelectorAll('#items-scope-tabs [data-items-scope]').forEach(btn => {
+        const active = btn.dataset.itemsScope === itemsScope;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+    });
+    const sourceReceipts = itemsScope === 'period' ? getPeriodEntries(period).actual : appData.receipts;
+    const items = buildItemIndex(sourceReceipts);
     const statsEl = document.getElementById('basket-stats');
     const container = document.getElementById('items-container');
     const categorySelect = document.getElementById('item-category-filter');
@@ -1737,16 +3047,12 @@ function initAnalysisControls() {
             document.querySelector(`[role="tab"][data-analysis-tab="${next}"]`)?.focus();
         });
     });
-    document.querySelectorAll('[data-trend-range]').forEach(button => {
-        button.addEventListener('click', () => {
-            trendRange = Number(button.dataset.trendRange) || 6;
-            document.querySelectorAll('[data-trend-range]').forEach(other => {
-                const active = other === button;
-                other.classList.toggle('is-active', active);
-                other.setAttribute('aria-pressed', String(active));
-            });
-            renderTrendPanel();
-        });
+    document.getElementById('btn-trend-change-period')?.addEventListener('click', openPeriodSheet);
+    document.getElementById('items-scope-tabs')?.addEventListener('click', event => {
+        const button = event.target.closest('[data-items-scope]');
+        if (!button) return;
+        itemsScope = button.dataset.itemsScope === 'period' ? 'period' : 'all';
+        renderItemsPanel();
     });
     let timer = 0;
     document.getElementById('item-search').addEventListener('input', () => {
@@ -2113,17 +3419,22 @@ function renderRecurringSettings() {
         container.innerHTML = '<p class="muted-copy">まだ登録されていません。家賃、通信費、サブスクなどを登録すると、毎月の支出に自動で入ります。</p>';
         return;
     }
-    const monthly = settings.recurring.filter(expense => !expense.end_month || expense.end_month >= monthKey(new Date()))
-        .reduce((sum, expense) => sum + expense.amount, 0);
-    container.innerHTML = `<p class="settings-summary">毎月の固定費 ${formatCurrency(monthly)}${settings.recurring.some(expense => !expense.amount) ? ' ＋ 毎月入力するもの' : ''}</p>` +
+    // 今月かかる分だけを合計する（開始前・終了済みは含めない）。
+    const thisMonth = monthKey(new Date());
+    const active = settings.recurring.filter(expense => expense.start_month <= thisMonth && (!expense.end_month || expense.end_month >= thisMonth));
+    const monthly = active.reduce((sum, expense) => sum + expense.amount, 0);
+    const monthText = value => `${value.slice(0, 4)}年${Number(value.slice(5, 7))}月`;
+    container.innerHTML = `<p class="settings-summary">今月の固定費 ${formatCurrency(monthly)}${active.some(expense => !expense.amount) ? ' ＋ 毎月入力するもの' : ''}</p>` +
         settings.recurring.map(expense => {
-            const ended = expense.end_month && expense.end_month < monthKey(new Date());
+            const ended = expense.end_month && expense.end_month < thisMonth;
+            const upcoming = expense.start_month > thisMonth;
+            const period = upcoming ? ` · ${monthText(expense.start_month)}から` : (expense.end_month ? ` · ${monthText(expense.end_month)}まで` : '');
             return `
             <div class="settings-row${ended ? ' is-muted' : ''}">
                 <span class="settings-row-icon">${icon('repeat')}</span>
                 <span class="settings-row-main">
                     <span class="settings-row-title">${escapeHtml(expense.name)}</span>
-                    <span class="settings-row-meta">${categoryDot(expense.category)}${escapeHtml(expense.category)} · 毎月${expense.day}日${expense.end_month ? ` · ${expense.end_month.replace('-', '年')}月まで` : ''}${ended ? '（終了）' : ''}</span>
+                    <span class="settings-row-meta">${categoryDot(expense.category)}${escapeHtml(expense.category)} · 毎月${expense.day}日${period}${ended ? '（終了）' : ''}</span>
                 </span>
                 <span class="settings-row-value">${expense.amount ? formatCurrency(expense.amount) : '毎月入力'}</span>
                 <span class="settings-row-actions">
@@ -2185,7 +3496,13 @@ function openRecurringEditor(expense = null, preset = {}) {
         </form>`, body => body.querySelector('input[name="name"]')?.focus(), [
         ...(expense ? [{
             label: '削除', icon: 'trash', variant: 'danger', close: false, onClick: async () => {
-                if (!window.confirm(`固定費「${expense.name}」を削除します。これまでに自動計上していた分も表示されなくなります。解約しただけなら終了月を入れてください。`)) return false;
+                const confirmed = await confirmDialog({
+                    title: `固定費「${expense.name}」を削除しますか？`,
+                    message: 'これまで自動で計上していた分も、すべての月から消えます。解約しただけなら、削除せずに終了月を入れてください。',
+                    confirmLabel: '削除する',
+                    danger: true
+                });
+                if (!confirmed) return false;
                 const settings = window.KakeiboSettings.get();
                 settings.recurring = settings.recurring.filter(item => item.id !== expense.id);
                 try {
@@ -2251,8 +3568,18 @@ function applyTheme(choice) {
         if (choice === 'auto') localStorage.removeItem(THEME_STORAGE_KEY);
         else localStorage.setItem(THEME_STORAGE_KEY, choice);
     } catch (_) { /* 保存できなくても今回の表示には反映する */ }
+    syncThemeColor();
     renderThemeSwitch();
     renderCurrentPage();
+}
+
+// スマホの上端（ステータスバー）の色を、選んだテーマの背景色に合わせる。
+function syncThemeColor() {
+    const choice = currentThemeChoice();
+    document.querySelectorAll('meta[name="theme-color"]').forEach(meta => {
+        if (!meta.dataset.original) meta.dataset.original = meta.content;
+        meta.content = choice === 'dark' ? '#0d0d0d' : (choice === 'light' ? '#f4f4f1' : meta.dataset.original);
+    });
 }
 
 function renderThemeSwitch() {
@@ -2266,7 +3593,9 @@ function renderThemeSwitch() {
 
 // ===== 書き出し =====
 function csvCell(value) {
-    const text = String(value ?? '');
+    let text = String(value ?? '');
+    // 店名や品名が = + - @ で始まると、Excelで開いたときに数式として動いてしまうため ' を付ける。
+    if (typeof value === 'string' && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
     return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
@@ -2283,12 +3612,15 @@ function downloadBlob(blob, filename) {
 
 function downloadCsv() {
     const header = ['日付', '種類', 'お店・支払先', '品名', 'カテゴリ', '単価', '数量', '金額', 'メモ', '状態'];
+    const statusLabels = { validated: '確認済み', review: '要確認', extracted: '読み取り済み', manual: '手入力', recurring: '自動計上' };
     const rows = [header];
-    sortByDateDesc(appData.receipts).forEach(receipt => {
+    // 自動計上した固定費も含めて、画面の合計と同じになるようにする。
+    sortByDateDesc(entriesThroughToday()).forEach(receipt => {
         const kind = { receipt: 'レシート', manual: '手入力', recurring: '固定費' }[entryKind(receipt)];
         const date = formatDate(receipt.date);
-        (receipt.items.length ? receipt.items : [{ name: '', category: '', price: 0, quantity: 1, line_total: receipt.total }]).forEach(item => {
-            rows.push([date, kind, receipt.store, item.name, item.category, item.price, item.quantity, getItemLineTotal(item), receipt.memo || '', receipt.status]);
+        const items = receipt.items || [];
+        (items.length ? items : [{ name: '', category: '', price: 0, quantity: 1, line_total: receipt.total }]).forEach(item => {
+            rows.push([date, kind, receipt.store, item.name, item.category, item.price, item.quantity, getItemLineTotal(item), receipt.memo || '', statusLabels[receipt.status] || receipt.status || '']);
         });
     });
     const csv = '\ufeff' + rows.map(row => row.map(csvCell).join(',')).join('\r\n');
@@ -2330,7 +3662,55 @@ function initSettingsControls() {
 }
 
 // ===== 手入力 =====
-const entryForm = { mode: 'new', entry: null, recurring: null, category: null };
+const entryForm = { mode: 'new', entry: null, recurring: null, category: null, favorites: [] };
+
+// 最近半年の手入力から、2回以上使った内容を多い順に出す（ワンタップで入力するため）。
+function frequentManualEntries(limit = 4) {
+    const since = Date.now() - 180 * 24 * 60 * 60 * 1000;
+    const groups = new Map();
+    appData.receipts.forEach(receipt => {
+        if (entryKind(receipt) !== 'manual' || isLinkedToRecurring(receipt)) return;
+        const date = parseDate(receipt.date);
+        const item = receipt.items?.[0];
+        if (!isValidDate(date) || date.getTime() < since || !item?.name) return;
+        const store = receipt.store && receipt.store !== item.name ? receipt.store : '';
+        const key = [item.name, item.category, store].join('\u0000');
+        const group = groups.get(key) || { name: item.name, category: item.category || 'その他', store, count: 0, latest: 0, amount: 0 };
+        group.count += 1;
+        if (date.getTime() >= group.latest) {
+            group.latest = date.getTime();
+            group.amount = entryTotal(receipt);
+        }
+        groups.set(key, group);
+    });
+    return [...groups.values()]
+        .filter(group => group.count >= 2)
+        .sort((a, b) => b.count - a.count || b.latest - a.latest)
+        .slice(0, limit);
+}
+
+function renderQuickEntries(favorites) {
+    const container = document.getElementById('entry-quick-entries');
+    entryForm.favorites = favorites;
+    container.hidden = !favorites.length;
+    container.innerHTML = favorites.length
+        ? `<span class="quick-label">よく使う</span>${favorites.map((favorite, index) => `
+            <button type="button" class="chip chip-quick" data-quick-entry="${index}">
+                ${categoryDot(favorite.category)}<span>${escapeHtml(favorite.name)}</span><span class="chip-sub">${formatCurrency(favorite.amount)}</span>
+            </button>`).join('')}`
+        : '';
+}
+
+function updateQuickDates() {
+    const value = document.getElementById('entry-date').value;
+    document.querySelectorAll('[data-quick-date]').forEach(button => {
+        const date = new Date();
+        date.setDate(date.getDate() + Number(button.dataset.quickDate));
+        const active = toInputDate(date) === value;
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-pressed', String(active));
+    });
+}
 
 function renderEntryCategoryChips(selected) {
     const container = document.getElementById('entry-category-chips');
@@ -2369,7 +3749,9 @@ function openManualEntry(options = {}) {
     document.getElementById('entry-store').value = entry && entry.store !== item?.name ? entry.store : '';
     document.getElementById('entry-memo').value = entry?.memo || '';
     document.getElementById('entry-date').value = toInputDate(defaultDate);
+    updateQuickDates();
     renderEntryCategoryChips(category);
+    renderQuickEntries(entry || recurring ? [] : frequentManualEntries());
 
     const suggestions = [...new Set(appData.receipts.filter(receipt => entryKind(receipt) === 'manual').flatMap(receipt => (receipt.items || []).map(entryItem => entryItem.name)))].slice(0, 50);
     document.getElementById('entry-name-suggestions').innerHTML = suggestions.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
@@ -2462,9 +3844,7 @@ async function saveManualEntry(event) {
         lastSharedSyncAt = Date.now();
         updateStorageStatus();
         closeManualEntry();
-        const entryDate = startOfMonth(date);
-        if (!isSameMonth(entryDate, currentMonth)) setMonth(entryDate);
-        else renderCurrentPage();
+        ensureDateVisibleInPeriod(date);
         showToast(editing ? `「${name}」を更新しました` : `${formatCurrency(amount)}（${name}）を記録しました`);
     } catch (error) {
         showToast(error instanceof Error ? error.message : '記録できませんでした', 'alert');
@@ -2496,6 +3876,31 @@ function initManualEntry() {
     amount.addEventListener('compositionend', formatAmount);
     amount.addEventListener('blur', formatAmount);
     document.getElementById('btn-manual-entry').addEventListener('click', () => openManualEntry());
+
+    // 「今日」「昨日」で日付をワンタップ入力する。
+    document.getElementById('entry-quick-dates').addEventListener('click', event => {
+        const button = event.target.closest('[data-quick-date]');
+        if (!button) return;
+        const date = new Date();
+        date.setDate(date.getDate() + Number(button.dataset.quickDate));
+        document.getElementById('entry-date').value = toInputDate(date);
+        updateQuickDates();
+    });
+    document.getElementById('entry-date').addEventListener('input', updateQuickDates);
+    document.getElementById('entry-date').addEventListener('change', updateQuickDates);
+
+    // よく使う内容を選ぶと、内容・カテゴリ・支払先をまとめて入れる。金額は空欄のときだけ前回の額を入れる。
+    document.getElementById('entry-quick-entries').addEventListener('click', event => {
+        const button = event.target.closest('[data-quick-entry]');
+        const favorite = button ? entryForm.favorites[Number(button.dataset.quickEntry)] : null;
+        if (!favorite) return;
+        document.getElementById('entry-name').value = favorite.name;
+        document.getElementById('entry-store').value = favorite.store;
+        renderEntryCategoryChips(favorite.category);
+        if (!parseAmount(amount.value)) amount.value = favorite.amount ? favorite.amount.toLocaleString('ja-JP') : '';
+        amount.focus({ preventScroll: true });
+        amount.select?.();
+    });
 }
 
 // ===== 記録の入口（スマホの＋ボタン） =====
@@ -2691,6 +4096,7 @@ function createImageLightbox() {
         caption.textContent = label;
         root.hidden = false;
         applyView({ scale: 1, x: 0, y: 0 });
+        pushOverlayHistory();
         closeButton.focus();
     }
 
@@ -2702,6 +4108,7 @@ function createImageLightbox() {
         image.removeAttribute('src');
         if (returnFocus && typeof returnFocus.focus === 'function' && document.contains(returnFocus)) returnFocus.focus();
         returnFocus = null;
+        releaseOverlayHistory();
     }
 
     closeButton.addEventListener('click', close);
@@ -2726,6 +4133,61 @@ function createImageLightbox() {
     return { open, close };
 }
 
+// ===== 送信前の画像縮小 =====
+// スマホの写真は1枚で数MBある。サーバー側でも長辺1800pxに縮小して読み取るため、
+// 送る前に長辺2000pxへ縮小しても精度は変わらず、送信時間と通信量だけが大きく減る。
+// （10枚まとめて送ってもサーバーの受付上限32MBを超えないようにする意味もある）
+const UPLOAD_MAX_DIMENSION = 2000;
+const UPLOAD_JPEG_QUALITY = 0.85;
+const UPLOAD_KEEP_ORIGINAL_BYTES = 1.5 * 1024 * 1024;
+
+function loadImageFromFile(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+        image.onload = () => {
+            URL.revokeObjectURL(url);
+            resolve(image);
+        };
+        image.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('画像を読み込めませんでした'));
+        };
+        image.src = url;
+    });
+}
+
+// 縮小できない形式や失敗した場合は、元の画像をそのまま送る（サーバー側でも縮小する）。
+async function prepareUploadImage(file) {
+    if (!(file instanceof Blob) || !/^image\//.test(file.type || '')) return file;
+    try {
+        // <img> で読み込むと、スマホの写真の向き（EXIF）を反映した状態で描ける。
+        const image = await loadImageFromFile(file);
+        const width = image.naturalWidth;
+        const height = image.naturalHeight;
+        if (!width || !height) return file;
+        const scale = Math.min(1, UPLOAD_MAX_DIMENSION / Math.max(width, height));
+        // 小さいJPEGは再圧縮で文字がにじまないよう、そのまま送る。
+        if (scale === 1 && file.type === 'image/jpeg' && file.size <= UPLOAD_KEEP_ORIGINAL_BYTES) return file;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', UPLOAD_JPEG_QUALITY));
+        canvas.width = 0;
+        canvas.height = 0;
+        if (!blob || (file.type === 'image/jpeg' && blob.size >= file.size)) return file;
+        return new File([blob], file.name || 'receipt.jpg', { type: 'image/jpeg', lastModified: file.lastModified || Date.now() });
+    } catch (error) {
+        console.warn('画像を縮小できなかったため、元の画像を送ります。', error);
+        return file;
+    }
+}
+
 // ===== Human-in-the-Loop: アップロード & レビューモーダル =====
 function initUploadModal() {
     const modal = document.getElementById('receipt-modal');
@@ -2740,6 +4202,7 @@ function initUploadModal() {
     const selectedFileList = document.getElementById('selected-file-list');
     const closeBtn = document.getElementById('close-modal');
     const cancelBtn = document.getElementById('btn-modal-cancel');
+    const discardOneBtn = document.getElementById('btn-modal-discard-one');
     const approveBtn = document.getElementById('btn-modal-approve');
     const addItemBtn = document.getElementById('btn-add-item');
     const modalDialog = modal.querySelector('.modal-review');
@@ -2763,6 +4226,8 @@ function initUploadModal() {
     let reviewQueue = [];
     let currentReviewIndex = 0;
     let registeredReceiptCount = 0;
+    let discardedReceiptCount = 0;
+    let lastRegisteredDate = null;
     let selectedUploadFiles = [];
     // 確認ステップで照合する元画像。previewUrlは確認ステップ終了時に解放する。
     let reviewImages = [];
@@ -2771,11 +4236,16 @@ function initUploadModal() {
     let reviewSourceCollapsed = false;
     let analysisRunId = 0;
     let storedImageRequestId = 0;
+    // 読み取れなかった画像の説明（確認画面の上部に出す）
+    let analysisNotices = [];
+    // 編集中のレシートを変更したか（閉じるときの確認に使う）
+    let reviewDirty = false;
+    let closeConfirming = false;
     reviewItems = [];
 
     // モーダルを開く
     function openUploadModal() {
-        if (!modal.classList.contains('active')) openOverlay(modal, { focus: '#btn-open-camera' });
+        if (!modal.classList.contains('active')) openOverlay(modal, { focus: '#btn-open-camera', onRequestClose: requestCloseModal });
         goToStep(1);
     }
     document.getElementById('btn-upload').addEventListener('click', openUploadModal);
@@ -2786,50 +4256,99 @@ function initUploadModal() {
         resetModal();
     }
 
-    closeBtn.addEventListener('click', closeModal);
-
-    async function discardEditingReceipt() {
-        if (!editingReceiptId) {
-            closeModal();
-            return;
+    // まだ登録していない読み取り結果や、保存していない変更があるときの確認内容。
+    function unsavedReviewWarning() {
+        if (currentStep === 2) {
+            return { title: '解析を中止しますか？', message: '閉じると、いま解析中の結果は表示されません。', confirmLabel: '中止して閉じる' };
         }
-
-        const index = appData.receipts.findIndex(item => String(item.id) === String(editingReceiptId));
-        if (index < 0) {
-            closeModal();
-            return;
+        if (currentStep !== 3) return null;
+        if (editingReceiptId) {
+            return reviewDirty ? { title: '変更を保存せずに閉じますか？', message: '保存していない変更は失われます。', confirmLabel: '保存せずに閉じる' } : null;
         }
+        const remaining = reviewQueue.length - currentReviewIndex;
+        if (remaining <= 0) return null;
+        return {
+            title: remaining > 1 ? `まだ登録していない${remaining}件を破棄しますか？` : 'このレシートを登録せずに閉じますか？',
+            message: 'AIの読み取り結果は残りません。登録するには、もう一度読み取りが必要です。',
+            confirmLabel: '破棄する'
+        };
+    }
 
-        const removed = appData.receipts[index];
-        if (!window.confirm(`${removed.store || 'レシート'}のレシートを削除します。この操作は同じ家計簿の全メンバーへ反映されます。`)) return;
-
-        cancelBtn.disabled = true;
-        try {
-            await window.KakeiboShared.requestJson(`/receipts/${encodeURIComponent(editingReceiptId)}`, { method: 'DELETE' });
-            appData.receipts.splice(index, 1);
-            lastSharedSyncAt = Date.now();
-            closeModal();
-            updateStorageStatus();
-            showToast(`${removed.store || 'レシート'}の記録を削除しました`, 'trash');
-            renderCurrentPage();
-        } catch (error) {
-            console.error('共有レシートの削除に失敗しました。', error);
-            showToast(error instanceof Error ? error.message : 'レシートを削除できませんでした', '⚠️');
-        } finally {
-            cancelBtn.disabled = false;
+    // ×・キャンセル・背景のタップ・Esc・戻る操作は、すべてここを通して確認を挟む。
+    async function requestCloseModal() {
+        if (closeConfirming) return;
+        const warning = unsavedReviewWarning();
+        if (warning) {
+            closeConfirming = true;
+            const confirmed = await confirmDialog({ ...warning, cancelLabel: '続ける', danger: true });
+            closeConfirming = false;
+            if (!confirmed) return;
+        }
+        const hadRegistered = registeredReceiptCount;
+        const registeredDate = lastRegisteredDate;
+        closeModal();
+        if (hadRegistered > 0) {
+            showToast(`${hadRegistered}件は登録済みです（残りを破棄しました）`);
+            ensureDateVisibleInPeriod(registeredDate);
         }
     }
 
-    cancelBtn.addEventListener('click', () => {
-        if (currentStep === 3 && editingReceiptId) {
-            discardEditingReceipt();
+    closeBtn.addEventListener('click', requestCloseModal);
+    cancelBtn.addEventListener('click', requestCloseModal);
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) requestCloseModal();
+    });
+
+    // 複数レシートの確認中に、いま見ている1件だけを破棄して次のレシートへ進む。
+    discardOneBtn?.addEventListener('click', async () => {
+        if (currentStep !== 3 || editingReceiptId || closeConfirming) return;
+        const remainingAfter = reviewQueue.length - currentReviewIndex - 1;
+        const store = document.getElementById('review-store').value.trim() || 'このレシート';
+        const itemsTotal = reviewItems.reduce((sum, item) => sum + getItemLineTotal(item), 0);
+        const label = itemsTotal > 0 ? `「${store}（${formatCurrency(itemsTotal)}）」` : `「${store}」`;
+        closeConfirming = true;
+        const confirmed = await confirmDialog({
+            title: 'この1件だけを破棄しますか？',
+            message: remainingAfter > 0
+                ? `${label}を登録せずにスキップします。残りの${remainingAfter}件はそのまま続けて確認できます。`
+                : `${label}を登録せずに終了します。`,
+            confirmLabel: 'この1件を破棄',
+            cancelLabel: '戻る',
+            danger: true
+        });
+        closeConfirming = false;
+        if (!confirmed) return;
+
+        discardedReceiptCount += 1;
+        if (currentReviewIndex < reviewQueue.length - 1) {
+            currentReviewIndex += 1;
+            showReviewForm(reviewQueue[currentReviewIndex]);
+            approveBtn.disabled = false;
+            approveBtn.textContent = '承認して登録';
+            showToast(`${store}を破棄しました。次のレシートを確認してください`, 'trash');
             return;
         }
+
+        const totalRegistered = registeredReceiptCount;
+        const totalDiscarded = discardedReceiptCount;
+        const registeredDate = lastRegisteredDate;
         closeModal();
+        if (totalRegistered > 0) {
+            showToast(`${totalRegistered}件のレシートを登録しました（${totalDiscarded}件を破棄）`);
+            ensureDateVisibleInPeriod(registeredDate);
+        } else {
+            showToast('レシートを破棄しました', 'trash');
+        }
     });
-    modal.addEventListener('click', (e) => {
-        if (e.target === modal) closeModal();
-    });
+
+    function updateCancelLabel() {
+        const remaining = reviewQueue.length - currentReviewIndex;
+        const isBatchReview = currentStep === 3 && !editingReceiptId && remaining > 1;
+        modalDialog.classList.toggle('is-batch-review', isBatchReview);
+        if (discardOneBtn) discardOneBtn.hidden = !isBatchReview;
+        if (currentStep !== 3 || editingReceiptId) cancelBtn.textContent = 'キャンセル';
+        else cancelBtn.textContent = remaining > 1 ? '残りをすべて破棄' : 'この1件を破棄';
+    }
 
     // ステップ遷移
     function goToStep(step) {
@@ -2852,7 +4371,7 @@ function initUploadModal() {
 
         analyzeFilesButton.style.display = step === 1 ? 'inline-flex' : 'none';
         approveBtn.style.display = step === 3 ? 'inline-flex' : 'none';
-        cancelBtn.textContent = step === 3 ? '破棄する' : 'キャンセル';
+        updateCancelLabel();
         if (step !== 3) reviewFooterDiff.hidden = true;
         updateReviewLayoutMode();
         const modalBody = modal.querySelector('.modal-body');
@@ -2984,7 +4503,7 @@ function initUploadModal() {
         }
     });
 
-    // 実画像解析。APIへの送信は進捗演出より先に開始し、不要な待機を作らない。
+    // 実画像解析。画像の縮小が終わりしだい送信し、AIの処理中は待ち時間の目安を出す。
     async function analyzeFiles(entries) {
         const files = entries.map(entry => entry.file);
         // 解析中にモーダルを閉じた場合は、遅れて届いた結果を表示しない。
@@ -3007,19 +4526,23 @@ function initUploadModal() {
             s.querySelector('.a-step-status').textContent = '待機中';
         });
 
-        // リクエストを直ちに開始する。失敗も値として保持し、画面遷移中の未処理例外を防ぐ。
-        const analysisRequest = requestReceiptAnalysis(files).then(
+        // Step 1: 画像を縮小して送信する。失敗も値として保持し、画面遷移中の未処理例外を防ぐ。
+        ocrStep.classList.add('active');
+        ocrStep.querySelector('.a-step-status').textContent = '準備中...';
+        status.textContent = files.length > 1 ? `${files.length}枚の画像を送る準備をしています...` : '画像を送る準備をしています...';
+        const preparing = prepareUploadImages(files, done => {
+            if (runId !== analysisRunId) return;
+            ocrProgress.style.width = `${Math.round(done / files.length * 100)}%`;
+        });
+        const analysisRequest = preparing.then(sendReceiptAnalysis).then(
             resultData => ({ ok: true, resultData }),
             error => ({ ok: false, error })
         );
 
-        // Step 1: 画像送信（この演出中にも実際のリクエストは進行している）
-        ocrStep.classList.add('active');
-        ocrStep.querySelector('.a-step-status').textContent = '送信中...';
-        status.textContent = '画像を解析APIへ送信しています...';
-
         try {
-            await animateProgress(ocrProgress, 350);
+            await Promise.all([preparing, animateProgress(ocrProgress, 350)]);
+            if (runId !== analysisRunId) return;
+            ocrProgress.style.width = '100%';
             ocrStep.classList.remove('active');
             ocrStep.classList.add('completed');
             ocrStep.querySelector('.a-step-status').textContent = '送信済み ✓';
@@ -3027,13 +4550,16 @@ function initUploadModal() {
             // Step 2: OCR・品目抽出・金額補正・カテゴリ分類をAIが一括で行う。
             parseStep.classList.add('active');
             parseStep.querySelector('.a-step-status').textContent = '処理中...';
-            status.textContent = 'AIが文字・品目・金額・カテゴリを一括解析中...';
+            status.textContent = files.length > 1
+                ? `AIが${files.length}枚の画像を読み取っています（数枚ずつ同時に進めます）...`
+                : 'AIが文字・品目・金額・カテゴリを読み取っています...';
             parseProgress.classList.add('is-indeterminate');
 
             const outcome = await analysisRequest;
             if (runId !== analysisRunId) return;
             if (!outcome.ok) throw outcome.error;
-            const resultData = outcome.resultData;
+            const resultData = outcome.resultData.receipts;
+            analysisNotices = outcome.resultData.notices;
 
             parseProgress.classList.remove('is-indeterminate');
             parseProgress.style.width = '100%';
@@ -3055,6 +4581,8 @@ function initUploadModal() {
             reviewQueue = resultData;
             currentReviewIndex = 0;
             registeredReceiptCount = 0;
+            discardedReceiptCount = 0;
+            lastRegisteredDate = null;
             setReviewImages(entries.map((entry, index) => ({
                 previewUrl: entry.previewUrl,
                 name: entry.file.name || `撮影画像 ${index + 1}`
@@ -3084,44 +4612,40 @@ function initUploadModal() {
         }
     }
 
-    // バックエンドAPIで実画像を解析する。API障害時にテストデータへは切り替えない。
-    async function requestReceiptAnalysis(files) {
-        const formData = new FormData();
-        files.forEach(file => formData.append('files', file));
-        const authHeaders = window.KakeiboAuth?.getAuthorizationHeaders?.() || {};
-        if (window.KakeiboAuth?.enabled && !authHeaders.Authorization) {
-            window.KakeiboAuth.handleUnauthorized();
-            throw new Error('Googleログインが必要です。');
+    // 送る前に1枚ずつ縮小する（同時に縮小するとスマホのメモリが足りなくなることがある）。
+    async function prepareUploadImages(files, onProgress) {
+        const prepared = [];
+        for (const file of files) {
+            prepared.push({ original: file, upload: await prepareUploadImage(file) });
+            onProgress?.(prepared.length);
         }
-
-        const res = await fetch(getReceiptAnalyzeUrl(), {
-            method: 'POST',
-            headers: authHeaders,
-            body: formData
-        });
-        const resJson = await res.json().catch(() => ({}));
-        if (res.status === 401 || res.status === 403) {
-            window.KakeiboAuth?.handleUnauthorized?.(resJson.detail || 'このGoogleアカウントでは利用できません。');
-        }
-        if (!res.ok) throw new Error(resJson.detail || `解析APIエラー (${res.status})`);
-        if (!resJson.success) throw new Error(resJson.detail || '解析APIが失敗しました');
-
-        const resultData = normalizeAnalysisResults(resJson, files);
-        if (resultData.length === 0) throw new Error('画像からレシートを検出できませんでした');
-        return resultData;
+        return prepared;
     }
 
-    function getReceiptAnalyzeUrl() {
-        const configuredBase = typeof window !== 'undefined' ? window.KAKEIBO_API_BASE_URL : '';
-        const isLocalHost = typeof window !== 'undefined' && window.location
-            && ['localhost', '127.0.0.1'].includes(window.location.hostname);
-        const isHttpOrigin = typeof window !== 'undefined' && window.location
-            && /^https?:$/.test(window.location.protocol);
-        const defaultBase = isHttpOrigin && !isLocalHost
-            ? window.location.origin
-            : 'http://localhost:8000';
-        const baseUrl = String(configuredBase || defaultBase).replace(/\/+$/, '');
-        return `${baseUrl}/api/receipts/analyze`;
+    // バックエンドAPIで実画像を解析する。API障害時にテストデータへは切り替えない。
+    async function sendReceiptAnalysis(prepared) {
+        const files = prepared.map(entry => entry.original);
+        const formData = new FormData();
+        // ファイル名は元のまま送り、読み取り元の表示を変えない。
+        prepared.forEach(entry => formData.append('files', entry.upload, entry.original.name || 'receipt.jpg'));
+        const payload = await window.KakeiboShared.requestJson('/receipts/analyze', { method: 'POST', body: formData });
+        if (!payload.success) throw new Error(payload.detail || '解析APIが失敗しました');
+
+        const receipts = normalizeAnalysisResults(payload, files);
+        const images = Array.isArray(payload.images) ? payload.images : [];
+        const label = index => (images.length > 1 ? `${index + 1}枚目: ` : '');
+        const notices = images.flatMap((image, index) => {
+            if (image?.error) return [`${label(index)}${image.error}`];
+            if (Array.isArray(image?.receipts) && image.receipts.length === 0 && images.length > 1) {
+                return [`${label(index)}レシートが見つかりませんでした`];
+            }
+            return [];
+        });
+        if (receipts.length === 0) {
+            const firstError = images.find(image => image?.error)?.error;
+            throw new Error(firstError || '画像からレシートを検出できませんでした。明るい場所で、レシート全体が写るように撮ってください。');
+        }
+        return { receipts, notices };
     }
 
     // 各レシートに、読み取り元となった選択画像の番号(source_image_index)を付ける。特定できなければnull。
@@ -3163,24 +4687,41 @@ function initUploadModal() {
         return receipts;
     }
 
+    // 画面が裏に回ると requestAnimationFrame が止まるため、時間で打ち切って処理を先へ進める。
     function animateProgress(fillEl, duration) {
         return new Promise(resolve => {
             const start = performance.now();
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                fillEl.style.width = '100%';
+                resolve();
+            };
             function update(now) {
-                const elapsed = now - start;
-                const progress = Math.min(elapsed / duration, 1);
+                if (done) return;
+                const progress = Math.min((now - start) / duration, 1);
                 fillEl.style.width = (progress * 100) + '%';
                 if (progress < 1) requestAnimationFrame(update);
-                else resolve();
+                else finish();
             }
             requestAnimationFrame(update);
+            setTimeout(finish, duration + 80);
         });
     }
 
     // レビューフォーム表示
     function showReviewForm(result) {
         document.getElementById('review-store').value = (result && result.store) || '';
-        document.getElementById('review-date').value = (result && result.date) || '';
+        const dateValue = toDateTimeInputValue(result && result.date);
+        // 日付を読み取れなかったときは今の日時を入れて確認を促す（空欄のまま保存されるのを防ぐ）。
+        document.getElementById('review-date').value = dateValue || (editingReceiptId ? '' : toDateTimeInputValue(new Date()));
+        const dateNote = document.getElementById('review-date-note');
+        dateNote.hidden = Boolean(dateValue);
+        dateNote.textContent = editingReceiptId
+            ? '日時を入力してください。'
+            : '日付を読み取れなかったため、今の日時を入れています。レシートの日付と合っているか確認してください。';
+        reviewDirty = false;
 
         const confidence = Math.max(0, Math.min(100, Math.round(Number(result && result.confidence) * 100 || 0)));
         document.getElementById('confidence-fill-lg').style.width = confidence + '%';
@@ -3331,14 +4872,48 @@ function initUploadModal() {
 
     function updateReviewBatchStatus() {
         const status = document.getElementById('review-batch-status');
-        if (!status || reviewQueue.length <= 1) {
-            if (status) status.hidden = true;
-            cancelBtn.textContent = '破棄する';
-            return;
+        status.hidden = reviewQueue.length <= 1;
+        if (reviewQueue.length > 1) {
+            const details = [];
+            if (registeredReceiptCount > 0) details.push(`登録済み ${registeredReceiptCount}件`);
+            if (discardedReceiptCount > 0) details.push(`破棄 ${discardedReceiptCount}件`);
+            status.textContent = `${currentReviewIndex + 1} / ${reviewQueue.length} 件目を確認中${details.length ? `（${details.join('・')}）` : ''}`;
+        } else {
+            status.textContent = '';
         }
-        status.hidden = false;
-        status.textContent = `${currentReviewIndex + 1} / ${reviewQueue.length} 件目を確認中`;
-        cancelBtn.textContent = '残りを破棄';
+        const notices = document.getElementById('review-notices');
+        const visible = !editingReceiptId && analysisNotices.length > 0;
+        notices.hidden = !visible;
+        notices.innerHTML = visible
+            ? `${icon('alert')}<div><strong>読み取れなかった画像があります</strong><ul>${analysisNotices.map(text => `<li>${escapeHtml(text)}</li>`).join('')}</ul></div>`
+            : '';
+        updateCancelLabel();
+    }
+
+    // 同じ写真、または同じ日・同じ金額のレシートがすでにあれば、二重登録の可能性を知らせる。
+    function findPossibleDuplicate() {
+        if (editingReceiptId) return null;
+        const date = parseDate(document.getElementById('review-date').value);
+        if (!isValidDate(date)) return null;
+        const itemsTotal = reviewItems.reduce((sum, item) => sum + getItemLineTotal(item), 0);
+        const totals = new Set([itemsTotal, Math.round(Number(receiptTotalInput.value) || 0)].filter(value => value > 0));
+        const sha = reviewQueue[currentReviewIndex]?.image_storage?.sha256;
+        const day = dayKey(date);
+        return appData.receipts.find(receipt => {
+            if (entryKind(receipt) !== 'receipt' || !totals.has(entryTotal(receipt))) return false;
+            if (sha && receipt.image_storage?.sha256 === sha) return true;
+            const receiptDate = parseDate(receipt.date);
+            return isValidDate(receiptDate) && dayKey(receiptDate) === day;
+        }) || null;
+    }
+
+    function updateDuplicateWarning() {
+        const box = document.getElementById('review-duplicate');
+        const duplicate = currentStep === 3 ? findPossibleDuplicate() : null;
+        box.hidden = !duplicate;
+        box.innerHTML = duplicate
+            ? `${icon('alert')}<span><strong>二重登録かもしれません。</strong>${escapeHtml(formatMonthDay(duplicate.date))}の「${escapeHtml(duplicate.store)}」${formatCurrency(entryTotal(duplicate))}がすでに登録されています。</span>`
+            : '';
     }
 
     // レビュー品目テーブル描画
@@ -3395,8 +4970,9 @@ function initUploadModal() {
 
         tbody.querySelectorAll('.review-item-delete').forEach(btn => {
             btn.addEventListener('click', (e) => {
-                const index = parseInt(e.target.dataset.index);
+                const index = parseInt(e.currentTarget.dataset.index);
                 reviewItems.splice(index, 1);
+                reviewDirty = true;
                 renderReviewItems();
             });
         });
@@ -3416,6 +4992,7 @@ function initUploadModal() {
         const total = reviewItems.reduce((s, item) => s + getItemLineTotal(item), 0);
         document.getElementById('review-total').textContent = formatCurrency(total);
         updateReviewTotalCheck(total);
+        updateDuplicateWarning();
     }
 
     // 品目の合計とレシート記載の合計を照合し、差額があれば本文とフッターの両方で知らせる。
@@ -3441,10 +5018,18 @@ function initUploadModal() {
 
     receiptTotalInput.addEventListener('input', () => {
         updateReviewTotalCheck(reviewItems.reduce((sum, item) => sum + getItemLineTotal(item), 0));
+        updateDuplicateWarning();
     });
+    document.getElementById('review-date').addEventListener('change', () => {
+        document.getElementById('review-date-note').hidden = true;
+        updateDuplicateWarning();
+    });
+    // 確認画面で何か変えたら、閉じるときに確認する。
+    document.getElementById('review-form').addEventListener('input', () => { reviewDirty = true; });
 
     // 品目追加
     addItemBtn.addEventListener('click', () => {
+        reviewDirty = true;
         reviewItems.push({
             id: reviewItems.length,
             name: '',
@@ -3459,31 +5044,53 @@ function initUploadModal() {
 
     // 承認して選択中の家計簿へ登録
     approveBtn.addEventListener('click', async () => {
-        const store = document.getElementById('review-store').value.trim();
-        const date = document.getElementById('review-date').value;
+        const storeInput = document.getElementById('review-store');
+        const dateInput = document.getElementById('review-date');
+        const store = storeInput.value.trim();
+        const date = dateInput.value;
 
         if (!store) {
-            showToast('店舗名を入力してください', '⚠️');
+            showToast('店舗名を入力してください', 'alert');
+            storeInput.focus();
             return;
         }
-        if (reviewItems.length === 0) {
-            showToast('品目を1つ以上追加してください', '⚠️');
+        if (!date) {
+            showToast('日時を入力してください', 'alert');
+            dateInput.focus();
+            return;
+        }
+        // 何も入っていない行は除き、金額だけで品名のない行は入力を促す。
+        const filledItems = reviewItems.filter(item => String(item.name || '').trim() || getItemLineTotal(item) > 0);
+        if (filledItems.length === 0) {
+            showToast('品目を1つ以上追加してください', 'alert');
+            return;
+        }
+        const unnamed = filledItems.find(item => !String(item.name || '').trim());
+        if (unnamed) {
+            const row = reviewItems.indexOf(unnamed);
+            showToast(`${row + 1}行目の品名を入力してください`, 'alert');
+            document.querySelector(`#review-items-body .review-item-name[data-index="${row}"]`)?.focus();
             return;
         }
 
-        const total = reviewItems.reduce((sum, item) => sum + getItemLineTotal(item), 0);
+        const items = filledItems.map(item => {
+            const quantity = Math.max(1, Math.round(Number(item.quantity) || 1));
+            const price = Math.max(0, Math.round(Number(item.price) || 0));
+            return {
+                name: String(item.name).trim(),
+                price,
+                quantity,
+                category: item.category || 'その他',
+                line_total: Math.max(0, Math.round(getItemLineTotal({ ...item, price, quantity })))
+            };
+        });
+        const total = items.reduce((sum, item) => sum + item.line_total, 0);
         const receipt = {
-            date: date || new Date().toISOString(),
+            date,
             store,
             source_filename: reviewQueue[currentReviewIndex]?.source_filename || '',
             image_storage: reviewQueue[currentReviewIndex]?.image_storage || null,
-            items: reviewItems.map(item => ({
-                name: item.name,
-                price: item.price,
-                quantity: item.quantity,
-                category: item.category,
-                line_total: getItemLineTotal(item)
-            })),
+            items,
             total,
             confidence: parseFloat(document.getElementById('confidence-pct').textContent) / 100 || 0.9,
             status: 'validated'
@@ -3519,6 +5126,8 @@ function initUploadModal() {
             lastSharedSyncAt = Date.now();
             updateStorageStatus();
             registeredReceiptCount += 1;
+            const parsedReceiptDate = parseDate(receipt.date);
+            if (isValidDate(parsedReceiptDate)) lastRegisteredDate = parsedReceiptDate;
             if (currentReviewIndex < reviewQueue.length - 1) {
                 currentReviewIndex += 1;
                 showReviewForm(reviewQueue[currentReviewIndex]);
@@ -3529,11 +5138,11 @@ function initUploadModal() {
             }
 
             const totalRegistered = registeredReceiptCount;
+            const totalDiscarded = discardedReceiptCount;
+            const registeredDate = lastRegisteredDate;
             closeModal();
-            showToast(`${totalRegistered}件のレシートを登録しました`);
-            const firstDate = parseDate(receipt.date);
-            if (isValidDate(firstDate) && !isSameMonth(firstDate, currentMonth)) setMonth(firstDate);
-            else renderCurrentPage();
+            showToast(`${totalRegistered}件のレシートを登録しました${totalDiscarded ? `（${totalDiscarded}件を破棄）` : ''}`);
+            ensureDateVisibleInPeriod(registeredDate);
         } catch (error) {
             console.error('共有レシートの保存に失敗しました。', error);
             showToast(error instanceof Error ? error.message : '共有レシートを保存できませんでした', '⚠️');
@@ -3548,6 +5157,11 @@ function initUploadModal() {
         storedImageRequestId += 1;
         clearReviewImages();
         reviewSource.hidden = true;
+        analysisNotices = [];
+        reviewDirty = false;
+        document.getElementById('review-notices').hidden = true;
+        document.getElementById('review-duplicate').hidden = true;
+        document.getElementById('review-date-note').hidden = true;
         goToStep(1);
         clearSelectedFiles();
         reviewItems = [];
@@ -3555,9 +5169,13 @@ function initUploadModal() {
         approveBtn.textContent = '承認して登録';
         approveBtn.disabled = false;
         cancelBtn.disabled = false;
+        if (discardOneBtn) discardOneBtn.hidden = true;
+        modalDialog.classList.remove('is-batch-review');
         reviewQueue = [];
         currentReviewIndex = 0;
         registeredReceiptCount = 0;
+        discardedReceiptCount = 0;
+        lastRegisteredDate = null;
         document.getElementById('review-items-body').innerHTML = '';
         document.getElementById('review-store').value = '';
         document.getElementById('review-date').value = '';
@@ -3584,10 +5202,13 @@ function initUploadModal() {
             items: (receipt.items || []).map(item => ({ ...item }))
         };
         editingReceiptId = receipt.id;
+        analysisNotices = [];
         reviewQueue = [draft];
         currentReviewIndex = 0;
         registeredReceiptCount = 0;
-        if (!modal.classList.contains('active')) openOverlay(modal);
+        discardedReceiptCount = 0;
+        lastRegisteredDate = null;
+        if (!modal.classList.contains('active')) openOverlay(modal, { onRequestClose: requestCloseModal });
         goToStep(3);
         document.getElementById('modal-title').textContent = 'レシートを編集';
         approveBtn.textContent = '更新を保存';
@@ -3608,7 +5229,8 @@ function initUploadModal() {
             galleryInput.value = '';
             galleryInput.click();
         },
-        openLightbox: (src, label) => imageLightbox.open(src, label)
+        openLightbox: (src, label) => imageLightbox.open(src, label),
+        closeLightbox: () => imageLightbox.close()
     };
 }
 
@@ -3643,6 +5265,7 @@ function initGlobalActions() {
         const categoryBar = event.target.closest('[data-history-category]');
         if (categoryBar) {
             historyFilter = 'all';
+            historyScope = 'month';
             document.getElementById('receipt-search').value = '';
             navigateTo('receipts');
             const select = document.getElementById('history-category-filter');
@@ -3695,14 +5318,37 @@ function queueRender() {
     });
 }
 
+// ホーム画面のアイコンを長押しして「記録する」を選んだとき（アプリのショートカット）。
+let pendingRecordShortcut = false;
+
+function openPendingShortcut() {
+    if (!pendingRecordShortcut) return;
+    pendingRecordShortcut = false;
+    if (window.matchMedia('(max-width: 899px)').matches || uploadBlocked()) openRecordSheet();
+    else window.KakeiboUpload?.open();
+}
+
 // ===== 初期化 =====
 document.addEventListener('DOMContentLoaded', () => {
     clearLegacyLocalData();
+    syncThemeColor();
+    // シートを開いたまま再読み込みされた場合、開いていないシートの履歴の印を消しておく。
+    if (history.state?.kakeiboOverlay) {
+        const { kakeiboOverlay, ...rest } = history.state;
+        history.replaceState(Object.keys(rest).length ? rest : null, '');
+    }
+    if (window.location.hash === '#record') {
+        pendingRecordShortcut = true;
+        history.replaceState(null, '', '#home');
+    }
 
     window.addEventListener('kakeibo:authenticated', () => {
         navigateTo(currentPage, { updateHash: false });
         loadSharedData({ force: true });
+        openPendingShortcut();
     });
+    // ログインを裏で更新した直後は、離れていた間の変更を読み込む。
+    window.addEventListener('kakeibo:token-refreshed', refreshSharedDataIfStale);
     window.addEventListener('kakeibo:signed-out', clearInMemoryData);
     window.addEventListener('kakeibo:settings-changed', () => {
         updateSyncBanner();
@@ -3735,4 +5381,5 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!window.KakeiboAuth?.enabled || window.KakeiboAuth.getToken()) {
         loadSharedData({ force: true });
     }
+    if (!window.KakeiboAuth?.enabled) openPendingShortcut();
 });

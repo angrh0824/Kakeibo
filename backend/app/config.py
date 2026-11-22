@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from pydantic_settings import BaseSettings
 
@@ -44,7 +43,6 @@ class Settings(BaseSettings):
     BILLING_GCS_CLASS_B_USD_PER_1000: float = 0.0004
     BILLING_GCS_EGRESS_USD_PER_GIB: float = 0.12
     BILLING_PAYPAY_RECIPIENT: str = "家計簿管理者"
-    DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./kakeibo.db")
     
     class Config:
         env_file = str(Path(__file__).resolve().parents[1] / ".env")
