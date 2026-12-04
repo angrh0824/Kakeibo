@@ -164,6 +164,9 @@
                                 method: 'PUT',
                                 body: JSON.stringify(payloadOf(normalize(local)))
                             });
+                            // 返事を待つ間に家計簿を切り替えていたら、前の家計簿の設定をいまの画面に入れない。
+                            // 端末に残った古い設定は、次に前の家計簿を開いたときに片付く。
+                            if (runGeneration !== generation) return current;
                             current = normalize(migrated.settings || local);
                             clearLocal();
                             window.showToast?.('この端末に保存していた予算・カテゴリ・固定費を共有設定へ移しました', 'sync');
@@ -203,6 +206,9 @@
     async function save(next) {
         ensureLoaded();
         const normalized = normalize(next);
+        // 返事を待つ間に家計簿を切り替えたら（generation が進む）、保存した内容をいまの画面には入れない。
+        // 入れてしまうと、前の家計簿の予算・カテゴリ・固定費が、切り替えた先の家計簿の設定として扱われる。
+        const runGeneration = generation;
         if (mode === 'local' || mode === 'default') {
             const response = await window.KakeiboShared?.request('/household/settings', {
                 method: 'PUT',
@@ -210,7 +216,9 @@
             }).catch(() => null);
             if (response && response.ok) {
                 const payload = await response.json().catch(() => ({}));
-                current = normalize(payload.settings || normalized);
+                const saved = normalize(payload.settings || normalized);
+                if (runGeneration !== generation) return saved;
+                current = saved;
                 mode = 'server';
                 announce();
                 return current;
@@ -219,6 +227,7 @@
                 const payload = await response.json().catch(() => ({}));
                 throw new Error(window.KakeiboShared?.detailMessage?.(payload.detail, '') || '設定を保存できませんでした。');
             }
+            if (runGeneration !== generation) return normalized;
             current = normalized;
             mode = 'local';
             writeLocal(current);
@@ -229,7 +238,9 @@
             method: 'PUT',
             body: JSON.stringify(payloadOf(normalized))
         });
-        current = normalize(payload.settings || normalized);
+        const saved = normalize(payload.settings || normalized);
+        if (runGeneration !== generation) return saved;
+        current = saved;
         announce();
         return current;
     }
@@ -237,13 +248,17 @@
     // カテゴリ名の変更、または別カテゴリへの統合。記録の品目もまとめて変更する。
     async function reassignCategory(fromName, toName, receipts = []) {
         ensureLoaded();
+        const runGeneration = generation;
         if (mode === 'server') {
             const payload = await window.KakeiboShared.requestJson('/household/categories/reassign', {
                 method: 'POST',
                 body: JSON.stringify({ from_name: fromName, to_name: toName })
             }).catch(error => { throw new Error(error instanceof Error ? error.message : 'カテゴリを変更できませんでした。'); });
-            current = normalize(payload.settings);
-            announce();
+            // 返事を待つ間に家計簿を切り替えていたら、前の家計簿の設定をいまの画面に入れない。
+            if (runGeneration === generation) {
+                current = normalize(payload.settings);
+                announce();
+            }
             return { affected: Number(payload.affected_receipts) || 0 };
         }
 
@@ -271,12 +286,15 @@
                 memo: receipt.memo || '',
                 recurring_id: receipt.recurring_id || ''
             };
+            // 途中で家計簿を切り替えたら、そこでやめる（前の家計簿の記録を、切り替えた先へ送らない）。
+            if (runGeneration !== generation) return { affected };
             await window.KakeiboShared.requestJson(`/receipts/${encodeURIComponent(receipt.id)}`, {
                 method: 'PUT',
                 body: JSON.stringify(body)
             });
             affected += 1;
         }
+        if (runGeneration !== generation) return { affected };
         const next = clone(current);
         const names = next.categories.map(category => category.name);
         if (names.includes(toName)) {
@@ -395,6 +413,13 @@
         localIso,
         mode: () => mode,
         isLoaded: () => loaded,
+        // この端末に残しておいた設定を、サーバーの返事を待たずに表示用として使う。
+        // 「読み込めた」とは見なさない（loaded は変えない）ため、古い内容でサーバーの設定を上書きすることはない。
+        preview(settings) {
+            if (loaded || !settings || typeof settings !== 'object') return false;
+            current = normalize(settings);
+            return true;
+        },
         reset() {
             generation += 1;
             loadPromise = null;

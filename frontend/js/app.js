@@ -2,7 +2,12 @@
 
 const LEGACY_STORAGE_KEY = 'kakeibo.appData.v1';
 const THEME_STORAGE_KEY = 'kakeibo.theme.v1';
-const SHARED_SYNC_STALE_MS = 15000;
+// アプリに戻ったときに、この時間より前の同期なら読み直す。
+const SHARED_SYNC_STALE_MS = 60000;
+// ふだんは「前回から変わった分」だけを受け取る。念のため、この期間ごとに全件を読み直して食い違いを直す。
+const FULL_RESYNC_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+// 内容が変わっていないときの端末への書き込みは、この間隔に1回まで（同期の起点を新しくしておくため）。
+const DEVICE_SAVE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'];
 
 // ===== アプリデータ =====
@@ -23,10 +28,28 @@ let reviewItems = [];
 let lastSharedSyncAt = 0;
 let sharedSyncPromise = null;
 let sharedSyncFailed = false;
-// 前回読み込んだ記録の内容。同じなら描き直さない。
-let receiptsSignature = '';
+// 読み込みをサーバーに断られたとき（短い時間に読み込みが続いたとき）の案内。あれば、通信の案内の代わりに見せる。
+let sharedSyncMessage = '';
 // 家計簿の切り替えやログアウトで増やし、それ以前に始めた読み込みの結果を捨てる。
 let syncGeneration = 0;
+// 次の同期でサーバーへ伝える起点（サーバーが返した値をそのまま返す）。空なら全件を読む。
+let syncCursor = '';
+// いま画面に出している記録の持ち主（どの家計簿を、誰が読み込んだか）。端末へ保存するときの宛先になる。
+let syncOwner = { householdId: '', subject: '' };
+let lastFullSyncAt = 0;
+// この端末に保存しておいた記録を表示していて、サーバーとの同期がまだ終わっていない状態。
+let restoredFromDevice = false;
+// この端末で記録を追加・変更・削除するたびに増やす。読み込み中に増えたら、その応答は使わない。
+let localChangeCount = 0;
+let resyncRequested = false;
+let cacheSaveTimer = 0;
+let lastDeviceSaveAt = 0;
+// 端末に残す設定（予算・カテゴリ・固定費）。サーバーから読めたものだけを入れる。
+let deviceSettings = null;
+// 最後に画面へ反映した設定の内容。同じ内容なら描き直さない。
+let renderedSettingsSnapshot = '';
+// 最後に同期で描いた日。日付が変わったら「今日」の表示も変わるので描き直す。
+let renderedDayKey = '';
 let detailImageObjectUrl = '';
 let analysisTab = 'trend';
 let itemsScope = 'all'; // 'all' | 'period'
@@ -514,7 +537,9 @@ function updateStorageStatus(message = '') {
         return;
     }
     if (!lastSharedSyncAt) {
-        status.textContent = '共有データを読み込み中...';
+        status.textContent = restoredFromDevice
+            ? `この端末に保存した${appData.receipts.length}件を表示しています（最新の内容を確認中）`
+            : '共有データを読み込み中...';
         return;
     }
     const savedAt = new Date(lastSharedSyncAt).toLocaleString('ja-JP');
@@ -528,7 +553,8 @@ function updateSyncBanner() {
     let message = '';
     let tone = 'info';
     if (sharedSyncFailed) {
-        message = '最新の記録を読み込めませんでした。通信状態を確認して、設定の「今すぐ同期」を押してください。';
+        // サーバーに「少し待って」と断られたときは、その案内を見せる（通信のせいではなく、「今すぐ同期」を押しても同じため）。
+        message = sharedSyncMessage || '最新の記録を読み込めませんでした。通信状態を確認して、設定の「今すぐ同期」を押してください。';
         tone = 'warning';
     } else if (settingsMode === 'local') {
         message = '予算・カテゴリ・固定費は、サーバー更新まではこの端末だけに保存されます。';
@@ -542,43 +568,288 @@ function renderCurrentPage() {
     navigateTo(currentPage, { updateHash: false });
 }
 
-async function loadSharedData({ announce = false, force = false } = {}) {
+// ===== 端末への保存と、変わった分だけの同期 =====
+// 端末へ保存するときの宛先。ログインを使わない環境（手元での確認用）は 'local' にまとめる。
+function activeHouseholdId() {
+    if (!window.KakeiboAuth?.enabled) return 'local';
+    return window.KakeiboAuth.getHouseholdId?.() || '';
+}
+
+function activeSubject() {
+    if (!window.KakeiboAuth?.enabled) return 'local';
+    return window.KakeiboAuth.getSubject?.() || window.KakeiboAuth.getUser?.()?.subject || '';
+}
+
+// いまの記録を端末へ保存する。起点（syncCursor）と記録は必ず組にして保存する。
+function saveCacheNow() {
+    window.clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = 0;
+    if (!window.KakeiboLocalStore || !syncCursor || !syncOwner.householdId || !syncOwner.subject) return;
+    lastDeviceSaveAt = Date.now();
+    window.KakeiboLocalStore.save({
+        householdId: syncOwner.householdId,
+        subject: syncOwner.subject,
+        cursor: syncCursor,
+        // その時点の一覧を写して渡す（書き込みは少し後になる。直後に画面の一覧を空にしても、保存する中身は変わらない）。
+        receipts: appData.receipts.slice(),
+        settings: deviceSettings,
+        fullSyncAt: lastFullSyncAt
+    });
+}
+
+// 端末への保存待ちを取り消し、いまの記録を端末へ書き込めない状態にする
+// （利用できなくなった家計簿の記録を、消した直後に書き戻さないため）。
+function discardPendingDeviceSave() {
+    window.clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = 0;
+    syncCursor = '';
+}
+
+function scheduleCacheSave() {
+    if (!window.KakeiboLocalStore || !syncCursor) return;
+    window.clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = window.setTimeout(saveCacheNow, 400);
+}
+
+// 保存できた記録をいまの一覧に入れる。同じIDがすでにあれば置き換える
+// （保存の返事より先に、同期が同じ記録を受け取っていた場合に二重にしないため）。
+function upsertLocalReceipt(saved) {
+    const index = appData.receipts.findIndex(item => String(item.id) === String(saved.id));
+    if (index >= 0) appData.receipts.splice(index, 1, saved);
+    else appData.receipts.push(saved);
+}
+
+// 保存や削除の返事を待つ間に、家計簿の切り替えなどで画面の一覧を作り直したかどうか。
+// 作り直していたら、いまの一覧は別の家計簿のものかもしれないので、返事の内容は一覧に入れずサーバーから読み直す
+// （同じ家計簿のままならその読み直しで届き、別の家計簿なら元の家計簿を次に開いたときに届く）。
+function listRebuiltSince(generation) {
+    if (generation === syncGeneration) return false;
+    loadSharedData({ refetch: true });
+    return true;
+}
+
+// 同じIDの記録が二重に入っていたら、後から入ったものを残して取り除く。取り除いたら true。
+function removeDuplicateReceipts() {
+    const seen = new Set();
+    let removed = false;
+    for (let index = appData.receipts.length - 1; index >= 0; index -= 1) {
+        const key = String(appData.receipts[index].id);
+        if (seen.has(key)) {
+            appData.receipts.splice(index, 1);
+            removed = true;
+        } else {
+            seen.add(key);
+        }
+    }
+    return removed;
+}
+
+// この端末で記録を追加・変更・削除した直後に呼ぶ。
+function noteLocalChange() {
+    localChangeCount += 1;
+    scheduleCacheSave();
+}
+
+// 前回この端末に保存した記録を先に画面へ入れる（記録の受け取りを待たずに表示できる）。
+// ログインを使う環境では、ログインの確認が済むまで画面は覆われているので、見えるのは確認が済んだ直後になる。
+async function restoreFromDevice(generation) {
+    if (!window.KakeiboLocalStore) return false;
+    const householdId = activeHouseholdId();
+    const subject = activeSubject();
+    if (!householdId || !subject) return false;
+    const record = await window.KakeiboLocalStore.load(householdId, subject);
+    if (generation !== syncGeneration || !record) return false;
+    // 読み出しを待つ間にログインの確認が終わり、選択中の家計簿や利用者が変わっていたら使わない
+    // （外された家計簿の記録を、切り替わったあとの画面に出さないため）。
+    if (householdId !== activeHouseholdId() || subject !== activeSubject()) return false;
+    if (lastSharedSyncAt || syncCursor) return false;
+    const receipts = record.receipts.map(normalizePersistedReceipt).filter(Boolean);
+    appData.receipts.splice(0, appData.receipts.length, ...receipts);
+    removeDuplicateReceipts();
+    syncCursor = record.cursor;
+    syncOwner = { householdId, subject };
+    lastFullSyncAt = Number(record.fullSyncAt) || 0;
+    lastDeviceSaveAt = Number(record.savedAt) || 0;
+    restoredFromDevice = true;
+    // 予算・カテゴリ・固定費も前回の内容で先に表示する（サーバーの返事が届いたら最新に置き換わる）。
+    if (record.settings && window.KakeiboSettings?.preview?.(record.settings)) {
+        deviceSettings = record.settings;
+        renderedSettingsSnapshot = stableJson(window.KakeiboSettings.get());
+    }
+    renderedDayKey = dayKey(new Date());
+    updateStorageStatus();
+    renderCurrentPage();
+    return true;
+}
+
+// 項目の並び順が違っても同じ内容なら同じ文字列になるようにする（内容が同じ記録を「変わった」と見なさないため）。
+function stableJson(value) {
+    return JSON.stringify(value, (key, entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        return Object.keys(entry).sort().reduce((sorted, name) => {
+            sorted[name] = entry[name];
+            return sorted;
+        }, {});
+    });
+}
+
+// サーバーから届いた「変わった記録」と「消えた記録」を、いまの記録に反映する。変化があれば true。
+function applyReceiptChanges(payload) {
+    if (!payload || !Array.isArray(payload.receipts)) throw new Error('共有データの形式が不正です。');
+    let changed = removeDuplicateReceipts();
+    const indexById = new Map(appData.receipts.map((receipt, index) => [String(receipt.id), index]));
+    payload.receipts.forEach((raw, offset) => {
+        if (!raw || raw.id === undefined || raw.id === null) return;
+        const receipt = normalizePersistedReceipt(raw, offset);
+        if (!receipt) return;
+        const key = String(receipt.id);
+        const index = indexById.get(key);
+        if (index === undefined) {
+            appData.receipts.push(receipt);
+            indexById.set(key, appData.receipts.length - 1);
+            changed = true;
+        } else if (stableJson(appData.receipts[index]) !== stableJson(receipt)) {
+            appData.receipts[index] = receipt;
+            changed = true;
+        }
+    });
+    const deleted = new Set((Array.isArray(payload.deleted_ids) ? payload.deleted_ids : []).map(String));
+    if (deleted.size) {
+        const removedImages = [];
+        for (let index = appData.receipts.length - 1; index >= 0; index -= 1) {
+            if (!deleted.has(String(appData.receipts[index].id))) continue;
+            const [removed] = appData.receipts.splice(index, 1);
+            if (removed?.image_storage?.object_name) removedImages.push(removed.image_storage.object_name);
+            changed = true;
+        }
+        removedImages.forEach(objectName => {
+            if (!appData.receipts.some(item => item.image_storage?.object_name === objectName)) evictReceiptImageCache(objectName);
+        });
+    }
+    return changed;
+}
+
+// 全件を受け取ったときは丸ごと差し替える。内容が同じなら false（描き直さない）。
+// sameOwner: いまの一覧が、読み直した家計簿・利用者のものかどうか。
+function replaceAllReceipts(payload, { sameOwner = false } = {}) {
+    const before = JSON.stringify(appData.receipts);
+    const previousImages = sameOwner ? receiptImageNames() : new Set();
+    if (!applySharedData(payload)) throw new Error('共有データの形式が不正です。');
+    // 同じ家計簿を読み直して無くなっていた記録の写真は、この端末からも消す。
+    const keptImages = receiptImageNames();
+    previousImages.forEach(objectName => {
+        if (!keptImages.has(objectName)) evictReceiptImageCache(objectName);
+    });
+    return JSON.stringify(appData.receipts) !== before;
+}
+
+// いまの記録に付いている写真の保存名。
+function receiptImageNames() {
+    return new Set(appData.receipts.map(receipt => receipt.image_storage?.object_name).filter(Boolean));
+}
+
+// 選んでいた家計簿のメンバーから外れると、サーバーは利用できる別の家計簿の内容を返す。
+// そのまま混ぜると別の家計簿の記録が混ざるので、表示する家計簿ごと切り替える。
+async function switchToServedHousehold(requestedId, servedId) {
+    // 外れた家計簿の記録は、この端末にも画面にも残さない。
+    // 保存待ちを取り消してから消す（取り消さないと、消した直後に同じ記録が端末へ書き戻される）。
+    discardPendingDeviceSave();
+    window.KakeiboLocalStore?.remove(requestedId);
+    if (activeHouseholdId() === servedId) {
+        // ログインの確認が先に終わり、選択中の家計簿はもう切り替わっている。読み込みだけやり直す。
+        clearInMemoryData();
+        loadSharedData({ force: true });
+        return;
+    }
+    try {
+        // 切り替えが済むと kakeibo:household-changed が届き、そこで画面を消して読み直す。
+        await window.KakeiboAuth.selectHousehold(servedId);
+        showToast('選んでいた家計簿を利用できなくなったため、利用できる家計簿に切り替えました', 'alert');
+    } catch (error) {
+        console.warn('家計簿を切り替えられませんでした。', error);
+        clearInMemoryData();
+    }
+}
+
+// announce: 終わったら件数を知らせる / force: 設定も読み直す / full: 全件を読み直す（今すぐ同期）
+// refetch: サーバー側でまとめて書き換えた直後。進行中の同期はその前の内容かもしれないので、終わってから読み直す。
+async function loadSharedData({ announce = false, force = false, full = false, refetch = false } = {}) {
     if (!window.KakeiboShared) return false;
     if (window.KakeiboAuth?.enabled && !window.KakeiboAuth.getToken()) return false;
-    if (sharedSyncPromise) return sharedSyncPromise;
+    if (sharedSyncPromise) {
+        if (full || refetch) return sharedSyncPromise.then(() => loadSharedData({ announce, force, full }));
+        return sharedSyncPromise;
+    }
 
     const generation = syncGeneration;
-    updateStorageStatus('共有データを同期中...');
     document.body.classList.add('is-syncing');
     let promise = null;
     promise = (async () => {
         try {
+            if (!lastSharedSyncAt && !syncCursor) await restoreFromDevice(generation);
+            if (generation !== syncGeneration) return false;
+            updateStorageStatus('共有データを同期中...');
+
+            const authEnabled = Boolean(window.KakeiboAuth?.enabled);
+            const requestedId = activeHouseholdId();
+            const subject = activeSubject();
+            const dueForFull = !lastFullSyncAt || Date.now() - lastFullSyncAt > FULL_RESYNC_INTERVAL_MS;
+            // 変わった分だけを頼めるのは、いまの記録が同じ家計簿・同じ利用者のもので、起点が分かっているときだけ。
+            const useDelta = !full && !dueForFull && Boolean(syncCursor) && Boolean(requestedId)
+                && syncOwner.householdId === requestedId && syncOwner.subject === subject;
+            const changesBefore = localChangeCount;
             const [payload] = await Promise.all([
-                window.KakeiboShared.requestJson('/receipts'),
+                window.KakeiboShared.requestJson('/receipts', useDelta ? { headers: { 'X-Sync-Since': syncCursor } } : {}),
                 window.KakeiboSettings?.load?.({ force }) || Promise.resolve()
             ]);
             // 読み込み中に家計簿を切り替えた場合、前の家計簿の結果は使わない。
             if (generation !== syncGeneration) return false;
-            // 日付が変わったら「今日」の表示も変わるので、日付も比較に含める。
-            const signature = `${dayKey(new Date())}|${JSON.stringify(payload?.receipts ?? payload)}`;
-            const firstLoad = !lastSharedSyncAt;
-            const changed = firstLoad || signature !== receiptsSignature;
-            if (changed && !applySharedData(payload)) throw new Error('共有データの形式が不正です。');
-            receiptsSignature = signature;
+
+            const servedId = authEnabled ? String(payload?.household_id || '') : '';
+            if (requestedId && servedId && servedId !== requestedId) {
+                await switchToServedHousehold(requestedId, servedId);
+                return false;
+            }
+            const householdId = servedId || requestedId;
+            if (changesBefore !== localChangeCount) {
+                // 読み込み中にこの端末で記録を変えた。届いた内容はその前の状態かもしれないので使わず、読み直す。
+                resyncRequested = true;
+                return false;
+            }
+
+            const isDelta = useDelta && payload?.mode === 'delta';
+            const dataChanged = isDelta
+                ? applyReceiptChanges(payload)
+                : replaceAllReceipts(payload, { sameOwner: syncOwner.householdId === householdId && syncOwner.subject === subject });
+            let changed = dataChanged;
+            if (!isDelta) lastFullSyncAt = Date.now();
+            syncCursor = typeof payload?.cursor === 'string' ? payload.cursor : '';
+            syncOwner = { householdId, subject };
+            const firstLoad = !lastSharedSyncAt && !restoredFromDevice;
+            restoredFromDevice = false;
             clearLegacyLocalData();
             lastSharedSyncAt = Date.now();
             sharedSyncFailed = false;
+            sharedSyncMessage = '';
             updateStorageStatus();
+            const today = dayKey(new Date());
+            if (firstLoad || today !== renderedDayKey) changed = true;
+            renderedDayKey = today;
             // 内容が同じなら描き直さない（アプリに戻るたびにグラフが動き直すのを防ぐ）。
             if (changed) renderCurrentPage();
+            // 端末への書き込みは、内容が変わったとき・全件を読み直したとき・起点が古くなったときだけ。
+            if (dataChanged || !isDelta || cacheSaveTimer || Date.now() - lastDeviceSaveAt > DEVICE_SAVE_INTERVAL_MS) saveCacheNow();
             if (announce) showToast(`${appData.receipts.length}件の記録を同期しました`, 'sync');
             return true;
         } catch (error) {
             if (generation !== syncGeneration) return false;
             console.error('共有データの同期に失敗しました。', error);
-            const wasLoading = !lastSharedSyncAt && !sharedSyncFailed;
+            const wasLoading = isInitialLoading();
             sharedSyncFailed = true;
-            updateStorageStatus('共有データを同期できませんでした');
+            sharedSyncMessage = error?.status === 429 && error instanceof Error ? error.message : '';
+            updateStorageStatus(restoredFromDevice
+                ? `同期できませんでした。この端末に保存した${appData.receipts.length}件を表示しています`
+                : '共有データを同期できませんでした');
             if (wasLoading) renderCurrentPage();
             if (announce) showToast(error instanceof Error ? error.message : '共有データを同期できませんでした', 'alert');
             return false;
@@ -586,6 +857,10 @@ async function loadSharedData({ announce = false, force = false } = {}) {
             if (sharedSyncPromise === promise) {
                 sharedSyncPromise = null;
                 document.body.classList.remove('is-syncing');
+                if (resyncRequested && generation === syncGeneration) {
+                    resyncRequested = false;
+                    window.setTimeout(() => loadSharedData(), 0);
+                }
             }
             updateSyncBanner();
         }
@@ -596,7 +871,7 @@ async function loadSharedData({ announce = false, force = false } = {}) {
 
 // ログイン直後の最初の読み込み中。記録がない人向けの案内や「記録はありません」を一瞬見せないために使う。
 function isInitialLoading() {
-    return !lastSharedSyncAt && !sharedSyncFailed;
+    return !lastSharedSyncAt && !sharedSyncFailed && !restoredFromDevice;
 }
 
 function skeletonRows(count, className = 'skeleton-row') {
@@ -608,6 +883,9 @@ function loadingState(label = '記録を読み込んでいます…') {
 }
 
 function refreshSharedDataIfStale() {
+    // ログイン画面に戻っている間（期限切れ・別の画面でのログアウトやアカウントの切り替えのあと）は読み込まない。
+    // 端末に残っているログインが別のアカウントのものだと、読み込みの結果からこの画面がそのアカウントで勝手にログインし直してしまう。
+    if (window.KakeiboAuth?.enabled && !window.KakeiboAuth.getUser?.()) return;
     if (Date.now() - lastSharedSyncAt >= SHARED_SYNC_STALE_MS) {
         loadSharedData();
     }
@@ -627,14 +905,24 @@ function clearReceiptImageCache() {
 }
 
 function clearInMemoryData() {
+    // 保存待ちの記録があれば、消す前にその家計簿の分として端末へ保存しておく。
+    if (cacheSaveTimer) saveCacheNow();
     syncGeneration += 1;
     sharedSyncPromise = null;
-    receiptsSignature = '';
+    resyncRequested = false;
     clearReceiptImageCache();
     document.body.classList.remove('is-syncing');
     appData.receipts.splice(0, appData.receipts.length);
     lastSharedSyncAt = 0;
     sharedSyncFailed = false;
+    sharedSyncMessage = '';
+    syncCursor = '';
+    syncOwner = { householdId: '', subject: '' };
+    lastFullSyncAt = 0;
+    lastDeviceSaveAt = 0;
+    deviceSettings = null;
+    restoredFromDevice = false;
+    renderedDayKey = '';
     window.KakeiboSettings?.reset?.();
     renderCurrentPage();
     updateStorageStatus('ログインすると選択中の家計簿を読み込みます');
@@ -1876,6 +2164,26 @@ function receiptImageCacheKey(objectName, { thumb = false } = {}) {
     return `${householdId}:${objectName}:${thumb ? 'thumb' : 'full'}`;
 }
 
+// 写真を1枚受け取る。一度受け取った写真はこの端末に残してあるので、あればそれを使う（通信しない）。
+// 保存した写真は後から書き換わらず、保存名は写真ごとに違うため、残したものが古くなることはない。
+async function fetchReceiptImageBlob(receiptId, objectName, { thumb = false } = {}) {
+    // 受け取りを待つ間にログアウト・家計簿の切り替え・記録の削除があったら、受け取った写真は端末に残さない
+    // （消したあとに、受け取り途中だった写真が書き戻されるのを防ぐ）。
+    const generation = syncGeneration;
+    const stamp = window.KakeiboLocalStore?.imageStamp?.();
+    const target = { subject: activeSubject(), householdId: activeHouseholdId(), objectName, thumb };
+    const stored = await window.KakeiboLocalStore?.getImage?.(target);
+    if (stored) return stored;
+    const response = await window.KakeiboShared.request(`/receipts/${encodeURIComponent(receiptId)}/image${thumb ? '?thumb=1' : ''}`);
+    if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.detail || 'レシート画像を読み込めませんでした。');
+    }
+    const blob = await response.blob();
+    if (generation === syncGeneration) window.KakeiboLocalStore?.putImage?.(target, blob, stamp);
+    return blob;
+}
+
 function getCachedReceiptImageUrl(objectName, { thumb = false } = {}) {
     if (!objectName) return '';
     return receiptImageCache.get(receiptImageCacheKey(objectName, { thumb }))?.objectUrl || '';
@@ -1883,6 +2191,8 @@ function getCachedReceiptImageUrl(objectName, { thumb = false } = {}) {
 
 function evictReceiptImageCache(objectName) {
     if (!objectName) return;
+    // 記録と一緒に、この端末に残した写真も消す。
+    window.KakeiboLocalStore?.removeImage?.({ subject: activeSubject(), householdId: activeHouseholdId(), objectName });
     [true, false].forEach(thumb => {
         const key = receiptImageCacheKey(objectName, { thumb });
         const entry = receiptImageCache.get(key);
@@ -1914,13 +2224,7 @@ function fetchReceiptImageUrl(receiptId, objectName, { thumb = false, priority =
         const run = async () => {
             try {
                 if (generation !== syncGeneration) throw new Error('家計簿が切り替わりました。');
-                const path = `/receipts/${encodeURIComponent(receiptId)}/image${thumb ? '?thumb=1' : ''}`;
-                const response = await window.KakeiboShared.request(path);
-                if (!response.ok) {
-                    const payload = await response.json().catch(() => ({}));
-                    throw new Error(payload.detail || 'レシート画像を読み込めませんでした。');
-                }
-                const blob = await response.blob();
+                const blob = await fetchReceiptImageBlob(receiptId, objectName, { thumb });
                 if (generation !== syncGeneration) throw new Error('家計簿が切り替わりました。');
                 const objectUrl = URL.createObjectURL(blob);
                 receiptImageCache.set(key, { objectUrl });
@@ -2401,14 +2705,20 @@ async function deleteEntry(entry) {
         danger: true
     });
     if (!confirmed) return false;
+    const generation = syncGeneration;
     try {
         await window.KakeiboShared.requestJson(`/receipts/${encodeURIComponent(entry.id)}`, { method: 'DELETE' });
+        if (listRebuiltSince(generation)) {
+            showToast(`「${label}」の記録を削除しました`, 'trash');
+            return false;
+        }
         const objectName = entry.image_storage?.object_name || '';
         const index = appData.receipts.findIndex(item => String(item.id) === String(entry.id));
         if (index >= 0) appData.receipts.splice(index, 1);
         if (objectName && !appData.receipts.some(item => item.image_storage?.object_name === objectName)) {
             evictReceiptImageCache(objectName);
         }
+        noteLocalChange();
         lastSharedSyncAt = Date.now();
         updateStorageStatus();
         renderCurrentPage();
@@ -3193,7 +3503,7 @@ function openItemEditor(item) {
                         method: 'PATCH',
                         body: JSON.stringify({ old_name: item.name, new_name: name, category })
                     });
-                    await loadSharedData({ force: true });
+                    await loadSharedData({ force: true, refetch: true });
                     showToast(names.includes(name) ? `「${item.name}」を「${name}」にまとめました` : `「${name}」を更新しました`);
                     openItemDetail(name);
                 } catch (error) {
@@ -3216,6 +3526,7 @@ function renderSettings() {
     renderThemeSwitch();
     updateStorageStatus();
     window.KakeiboAccess?.load();
+    window.KakeiboBilling?.loadForSettings?.();
 }
 
 function renderAccountCard() {
@@ -3351,10 +3662,19 @@ function openCategoryEditor(name = null) {
                     return false;
                 }
                 button.disabled = true;
+                const generation = syncGeneration;
                 try {
                     if (existing && nextName !== existing.name) {
                         const result = await window.KakeiboSettings.reassignCategory(existing.name, nextName, appData.receipts);
-                        await loadSharedData({ force: true });
+                        await loadSharedData({ force: true, refetch: true });
+                        if (generation !== syncGeneration) {
+                            // 返事を待つ間に家計簿が切り替わった。名前の変更は元の家計簿に済んでいる。
+                            // いまの設定は切り替えた先の家計簿のものなので、色はここでは保存しない（別の家計簿へ書き込まないため）。
+                            if (nextColor === existing.color) showToast(`「${existing.name}」を「${nextName}」に変更しました（${result.affected}件の記録）`);
+                            else showToast(`名前は「${nextName}」に変更しましたが、家計簿が切り替わったため、色は変更していません`, 'alert');
+                            closeDetailModal();
+                            return false;
+                        }
                         showToast(`「${existing.name}」を「${nextName}」に変更しました（${result.affected}件の記録）`);
                     }
                     const latest = window.KakeiboSettings.get();
@@ -3398,7 +3718,7 @@ function openCategoryDelete(name) {
                 button.disabled = true;
                 try {
                     const result = await window.KakeiboSettings.reassignCategory(name, target, appData.receipts);
-                    await loadSharedData({ force: true });
+                    await loadSharedData({ force: true, refetch: true });
                     closeDetailModal();
                     showToast(`「${name}」を削除し、${result.affected}件の記録を「${target}」へ移しました`, 'trash');
                     renderSettings();
@@ -3658,11 +3978,13 @@ function initSettingsControls() {
     document.getElementById('settings-sign-out').addEventListener('click', () => document.getElementById('btn-sign-out')?.click());
     document.getElementById('btn-export-csv').addEventListener('click', downloadCsv);
     document.getElementById('btn-export-data').addEventListener('click', downloadDataBackup);
-    document.getElementById('btn-sync-data').addEventListener('click', () => loadSharedData({ announce: true, force: true }));
+    document.getElementById('btn-sync-data').addEventListener('click', () => loadSharedData({ announce: true, force: true, full: true }));
 }
 
 // ===== 手入力 =====
 const entryForm = { mode: 'new', entry: null, recurring: null, category: null, favorites: [] };
+// 入力画面を開くたびに進む番号。保存の返事が届いたとき、同じ画面がまだ開いているかを見分ける。
+let entryFormSession = 0;
 
 // 最近半年の手入力から、2回以上使った内容を多い順に出す（ワンタップで入力するため）。
 function frequentManualEntries(limit = 4) {
@@ -3732,6 +4054,7 @@ function parseAmount(text) {
 function openManualEntry(options = {}) {
     const modal = document.getElementById('entry-modal');
     const { entry = null, recurring = null } = options;
+    entryFormSession += 1;
     entryForm.mode = entry ? 'edit' : 'new';
     entryForm.entry = entry;
     entryForm.recurring = recurring;
@@ -3814,18 +4137,24 @@ async function saveManualEntry(event) {
     };
     const save = document.getElementById('entry-save');
     save.disabled = true;
+    const generation = syncGeneration;
+    const session = entryFormSession;
     try {
         const payload = await window.KakeiboShared.requestJson(editing ? `/receipts/${encodeURIComponent(entryForm.entry.id)}` : '/receipts', {
             method: editing ? 'PUT' : 'POST',
             body: JSON.stringify(body)
         });
-        const saved = normalizePersistedReceipt({ ...body, ...payload.receipt }, appData.receipts.length);
-        if (editing) {
-            const index = appData.receipts.findIndex(receipt => String(receipt.id) === String(entryForm.entry.id));
-            if (index >= 0) appData.receipts.splice(index, 1, saved);
-        } else {
-            appData.receipts.push(saved);
+        if (listRebuiltSince(generation)) {
+            // 固定費の設定も、いま選んでいる家計簿のものに入れ替わっている。別の家計簿へ書き込まないよう、ここでは登録しない。
+            if (repeat) showToast('記録は保存しましたが、毎月の固定費にはまだ登録していません。設定の「固定費」から登録してください', 'alert');
+            else showToast(editing ? `「${name}」を更新しました` : `${formatCurrency(amount)}（${name}）を記録しました`);
+            // 保存は済んでいる。同じ入力画面が開いたままなら閉じる（もう一度押して二重に記録しないように）。
+            if (session === entryFormSession && document.getElementById('entry-modal').classList.contains('active')) closeManualEntry();
+            return;
         }
+        const saved = normalizePersistedReceipt({ ...body, ...payload.receipt }, appData.receipts.length);
+        upsertLocalReceipt(saved);
+        noteLocalChange();
         if (repeat) {
             // 今回の記録をその月の分として固定費に結びつけ、翌月以降は自動で計上する。
             const settings = window.KakeiboSettings.get();
@@ -3840,6 +4169,12 @@ async function saveManualEntry(event) {
                 memo
             });
             await window.KakeiboSettings.save(settings).catch(error => showToast(error instanceof Error ? error.message : '固定費を保存できませんでした', 'alert'));
+            if (listRebuiltSince(generation)) {
+                // 固定費の保存を待つ間に家計簿を切り替えた。記録も固定費も、元の家計簿に保存済み。切り替えた先の画面には触れない。
+                showToast(`${formatCurrency(amount)}（${name}）を記録しました`);
+                if (session === entryFormSession && document.getElementById('entry-modal').classList.contains('active')) closeManualEntry();
+                return;
+            }
         }
         lastSharedSyncAt = Date.now();
         updateStorageStatus();
@@ -3904,19 +4239,8 @@ function initManualEntry() {
 }
 
 // ===== 記録の入口（スマホの＋ボタン） =====
-function uploadBlocked() {
-    const upload = document.getElementById('btn-upload');
-    return upload?.dataset.billingBlocked === 'true' ? (upload.title || 'AI読み取りの利用上限に達しています') : '';
-}
-
 function openRecordSheet() {
-    const sheet = document.getElementById('record-sheet');
-    const blocked = uploadBlocked();
-    sheet.querySelectorAll('[data-record="camera"], [data-record="gallery"]').forEach(button => { button.disabled = Boolean(blocked); });
-    const note = document.getElementById('record-sheet-note');
-    note.hidden = !blocked;
-    note.textContent = blocked ? `${blocked}。手入力は使えます。` : '';
-    openOverlay(sheet);
+    openOverlay(document.getElementById('record-sheet'));
 }
 
 function initRecordSheet() {
@@ -4560,6 +4884,7 @@ function initUploadModal() {
             if (!outcome.ok) throw outcome.error;
             const resultData = outcome.resultData.receipts;
             analysisNotices = outcome.resultData.notices;
+            if (outcome.resultData.quotaNotice) showToast(outcome.resultData.quotaNotice, 'alert');
 
             parseProgress.classList.remove('is-indeterminate');
             parseProgress.style.width = '100%';
@@ -4645,7 +4970,18 @@ function initUploadModal() {
             const firstError = images.find(image => image?.error)?.error;
             throw new Error(firstError || '画像からレシートを検出できませんでした。明るい場所で、レシート全体が写るように撮ってください。');
         }
-        return { receipts, notices };
+        return { receipts, notices, quotaNotice: analysisQuotaNotice(payload.analysis_quota) };
+    }
+
+    // 1か月にAIで読み取れる枚数の残りが少なくなったら知らせる（上限に達してから初めて気づく、を防ぐ）。
+    function analysisQuotaNotice(quota) {
+        const limit = Number(quota?.limit) || 0;
+        if (!limit) return '';
+        const remaining = Math.max(0, Number(quota.remaining) || 0);
+        if (remaining > Math.max(5, Math.round(limit * 0.1))) return '';
+        return remaining > 0
+            ? `今月のAI読み取りは残り${remaining}枚です（上限${limit}枚）`
+            : `今月のAI読み取りの上限（${limit}枚）に達しました。翌月1日から再び使えます`;
     }
 
     // 各レシートに、読み取り元となった選択画像の番号(source_image_index)を付ける。特定できなければnull。
@@ -4836,12 +5172,7 @@ function initUploadModal() {
         reviewSourceMessage = '保存されたレシート画像を読み込み中...';
         renderReviewSource(reviewQueue[currentReviewIndex]);
         try {
-            const response = await window.KakeiboShared.request(`/receipts/${encodeURIComponent(receipt.id)}/image`);
-            if (!response.ok) {
-                const payload = await response.json().catch(() => ({}));
-                throw new Error(payload.detail || 'レシート画像を読み込めませんでした。');
-            }
-            const blob = await response.blob();
+            const blob = await fetchReceiptImageBlob(receipt.id, receipt.image_storage.object_name);
             if (requestId !== storedImageRequestId) return;
             setReviewImages([{ previewUrl: URL.createObjectURL(blob), name: receipt.source_filename || '保存画像' }]);
             reviewQueue.forEach(entry => { entry.source_image_index = 0; });
@@ -5098,16 +5429,26 @@ function initUploadModal() {
 
         approveBtn.disabled = true;
         approveBtn.textContent = editingReceiptId ? '更新中...' : '登録中...';
+        const generation = syncGeneration;
+        const reviewRun = analysisRunId;
+        // 返事を待つ間に画面の一覧を作り直していたら、確認中だった残りのレシートは元の家計簿のものなので続けない。
+        const stopAfterRebuild = message => {
+            showToast(message);
+            if (reviewRun === analysisRunId && modal.classList.contains('active')) closeModal();
+        };
         try {
             if (editingReceiptId) {
                 const payload = await window.KakeiboShared.requestJson(`/receipts/${encodeURIComponent(editingReceiptId)}`, {
                     method: 'PUT',
                     body: JSON.stringify(receipt)
                 });
+                if (listRebuiltSince(generation)) {
+                    stopAfterRebuild(`${store}のレシートを更新しました`);
+                    return;
+                }
                 const saved = normalizePersistedReceipt(payload.receipt, 0);
-                const existingIndex = appData.receipts.findIndex(item => String(item.id) === String(editingReceiptId));
-                if (existingIndex >= 0) appData.receipts.splice(existingIndex, 1, saved);
-                else appData.receipts.push(saved);
+                upsertLocalReceipt(saved);
+                noteLocalChange();
                 lastSharedSyncAt = Date.now();
                 editingReceiptId = null;
                 closeModal();
@@ -5121,8 +5462,13 @@ function initUploadModal() {
                 method: 'POST',
                 body: JSON.stringify(receipt)
             });
+            if (listRebuiltSince(generation)) {
+                stopAfterRebuild(`${store}のレシートを登録しました`);
+                return;
+            }
             const saved = normalizePersistedReceipt(payload.receipt, appData.receipts.length);
-            appData.receipts.push(saved);
+            upsertLocalReceipt(saved);
+            noteLocalChange();
             lastSharedSyncAt = Date.now();
             updateStorageStatus();
             registeredReceiptCount += 1;
@@ -5241,8 +5587,8 @@ function initGlobalActions() {
         const record = event.target.closest('[data-action="open-record"]');
         if (record) {
             event.preventDefault();
-            // スマホ、またはAI読み取りが上限で使えないときは、手入力も選べるシートを出す。
-            if (window.matchMedia('(max-width: 899px)').matches || uploadBlocked()) openRecordSheet();
+            // スマホでは、写真と手入力を選べるシートを出す。
+            if (window.matchMedia('(max-width: 899px)').matches) openRecordSheet();
             else window.KakeiboUpload?.open();
             return;
         }
@@ -5324,7 +5670,7 @@ let pendingRecordShortcut = false;
 function openPendingShortcut() {
     if (!pendingRecordShortcut) return;
     pendingRecordShortcut = false;
-    if (window.matchMedia('(max-width: 899px)').matches || uploadBlocked()) openRecordSheet();
+    if (window.matchMedia('(max-width: 899px)').matches) openRecordSheet();
     else window.KakeiboUpload?.open();
 }
 
@@ -5343,20 +5689,78 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     window.addEventListener('kakeibo:authenticated', () => {
+        const subject = activeSubject();
+        // 画面に残っている記録が別のアカウントや別の家計簿のものなら、見せる前に消す。
+        if (syncOwner.householdId && (syncOwner.subject !== subject || syncOwner.householdId !== activeHouseholdId())) clearInMemoryData();
+        // 別のアカウントの記録や、もう参加していない家計簿の記録がこの端末に残っていたら消す。
+        const households = window.KakeiboAuth?.getUser?.()?.households || [];
+        window.KakeiboLocalStore?.prune?.({ subject, householdIds: households.map(household => household.id) });
         navigateTo(currentPage, { updateHash: false });
         loadSharedData({ force: true });
         openPendingShortcut();
     });
     // ログインを裏で更新した直後は、離れていた間の変更を読み込む。
-    window.addEventListener('kakeibo:token-refreshed', refreshSharedDataIfStale);
-    window.addEventListener('kakeibo:signed-out', clearInMemoryData);
-    window.addEventListener('kakeibo:settings-changed', () => {
+    window.addEventListener('kakeibo:token-refreshed', () => {
+        // 更新のときに、選んでいた家計簿から外れていたと分かることがある（サーバーが利用できる別の家計簿に切り替える）。
+        // そのときは外れた家計簿の記録を画面からもこの端末からも消して、切り替わった家計簿を読み込む。
+        // もう参加していない家計簿の記録や写真がこの端末に残っていたら消す（いま表示している家計簿でなくても）。
+        const households = window.KakeiboAuth?.getUser?.()?.households || [];
+        const pruneDeviceCopies = () => window.KakeiboLocalStore?.prune?.({
+            subject: activeSubject(), householdIds: households.map(household => household.id)
+        });
+        if (syncOwner.householdId && (syncOwner.householdId !== activeHouseholdId() || syncOwner.subject !== activeSubject())) {
+            discardPendingDeviceSave();
+            clearInMemoryData();
+            pruneDeviceCopies();
+            loadSharedData({ force: true });
+            return;
+        }
+        pruneDeviceCopies();
+        refreshSharedDataIfStale();
+    });
+    window.addEventListener('kakeibo:signed-out', () => {
+        // 保存待ちを取り消してから消す（取り消さないと、この画面に残っていた記録が端末へ書き戻される）。
+        discardPendingDeviceSave();
+        clearInMemoryData();
+        // 別の画面でのログアウトの知らせが遅れて届き（この画面が眠っていたときなど）、その間に次の人がもうログインしていたら、
+        // 端末に残っているのはその人の記録と写真なので残し、ほかの人の分だけを消す。
+        // （この画面でログアウトしたとき・次の人がいないときは、ログイン情報が消えているので下の「すべて消す」へ進む。）
+        const nextSubject = window.KakeiboAuth?.getSubject?.() || '';
+        if (nextSubject) {
+            window.KakeiboLocalStore?.prune?.({ subject: nextSubject });
+            return;
+        }
+        // ログアウトしたら、この端末に残した記録も消す（共用の端末でほかの人に見えないように）。
+        window.KakeiboLocalStore?.clear();
+    });
+    // 利用を止められた・権限がなくなったときも、画面とこの端末に残した記録を消す。
+    window.addEventListener('kakeibo:access-lost', () => {
+        discardPendingDeviceSave();
+        clearInMemoryData();
+        window.KakeiboLocalStore?.clear();
+    });
+    window.addEventListener('kakeibo:settings-changed', event => {
         updateSyncBanner();
+        const detail = event.detail || {};
+        // サーバーから読めた設定は、次に開いたときにすぐ表示できるよう端末にも残す。
+        if (detail.mode === 'server' && detail.settings) {
+            deviceSettings = detail.settings;
+            scheduleCacheSave();
+        }
+        // 端末から先に表示した内容と同じなら描き直さない。
+        const snapshot = stableJson(detail.settings || null);
+        if (snapshot === renderedSettingsSnapshot) return;
+        renderedSettingsSnapshot = snapshot;
         queueRender();
     });
     window.addEventListener('focus', refreshSharedDataIfStale);
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden) refreshSharedDataIfStale();
+        // アプリを離れるときに、保存待ちの記録を端末へ書き出しておく。
+        else if (cacheSaveTimer) saveCacheNow();
+    });
+    window.addEventListener('pagehide', () => {
+        if (cacheSaveTimer) saveCacheNow();
     });
     // 端末のテーマが変わったらグラフの色を描き直す。
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {

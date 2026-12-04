@@ -1,0 +1,15 @@
+# Cloud Run へ公開するとき（gcloud run deploy --source backend）に送るファイルから、
+# 秘密の設定と不要なものを除く。
+# .dockerignore はイメージを作るときにだけ効く。送信そのものを止めるのは、このファイル。
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.git
+.gitignore
+.gcloudignore

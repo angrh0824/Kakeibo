@@ -67,7 +67,7 @@ class SharedReceiptApiTests(unittest.TestCase):
 
     @patch("app.api.endpoints.update_item_master")
     def test_update_shared_item_master(self, update_item_master):
-        update_item_master.return_value = 2
+        update_item_master.return_value = {"affected_receipts": 2, "scanned_receipts": 9}
         response = self.client.patch(
             "/api/items/master",
             json={"old_name": "牛乳", "new_name": "低脂肪乳", "category": "食費"},

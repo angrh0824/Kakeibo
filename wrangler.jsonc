@@ -1,0 +1,11 @@
+// Cloudflare（Workers の静的ファイル配信）で frontend/ をそのまま公開するための設定。
+// ビルドは不要。配信は、このフォルダーで `wrangler deploy` を実行して行う（GitHub へ push しただけでは Cloudflare は更新されない）。
+// 公開アドレス: https://kakeibo.er2-0.workers.dev
+// GitHub と連携して自動配信にする場合は、Cloudflare の画面でこの Worker（kakeibo）にリポジトリを接続する。name は変えないこと。
+{
+  "name": "kakeibo",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./frontend"
+  }
+}

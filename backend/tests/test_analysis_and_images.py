@@ -60,6 +60,26 @@ class AnalysisEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["detail"], "AIの応答をJSONとして解釈できませんでした。")
 
+    def test_all_images_failing_for_different_reasons_reports_each(self, allowed, names, analyze, compress, upload, record):
+        # 1枚目は写真として読めず、残りはAIに送ったあとで時間切れ。最初の1枚の理由だけを返すと、ほかの理由が隠れる。
+        unreadable = "画像を読み込めませんでした。JPEGまたはPNGの写真を選んでください。"
+        timed_out = "AIからの返事を受け取れませんでした。時間をおいてもう一度お試しください。"
+
+        def fake_compress(raw):
+            if raw == b"raw-a.heic":
+                raise ImageInputError(unreadable)
+            return raw, "image/jpeg"
+
+        compress.side_effect = fake_compress
+        analyze.side_effect = ReceiptAnalysisError(timed_out, ai_may_have_run=True)
+        response = self.client.post("/api/receipts/analyze", files=[_image("a.heic"), _image("b.jpg"), _image("c.jpg")])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["detail"], f"1枚目: {unreadable} 2・3枚目: {timed_out}")
+        # 理由が全部同じなら、これまでどおりその説明だけを返す。
+        response = self.client.post("/api/receipts/analyze", files=[_image("b.jpg"), _image("c.jpg")])
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["detail"], timed_out)
+
     def test_unreadable_image_is_a_bad_request(self, allowed, names, analyze, compress, upload, record):
         compress.side_effect = ImageInputError("画像を読み込めませんでした。JPEGまたはPNGの写真を選んでください。")
         response = self.client.post("/api/receipts/analyze", files=[_image("a.heic")])
@@ -124,6 +144,20 @@ class AiNormalizationTests(unittest.TestCase):
     def test_odd_confidence_does_not_break_the_batch(self):
         batch = normalize_receipt_batch({"receipts": [{"store": "店", "total": 100, "confidence": "high", "items": []}]})
         self.assertEqual(batch["receipts"][0]["confidence"], 0.0)
+
+    def test_bare_list_of_receipts_is_accepted(self):
+        # 「receipts」で包まずに、レシートの配列だけが返ってきた場合も読み取る。
+        batch = normalize_receipt_batch([
+            {"store": "店A", "total": 100, "items": [{"name": "a", "price": 100, "quantity": 1}]},
+            "レシートではない要素",
+            {"store": "店B", "total": 200, "items": []},
+        ])
+        self.assertEqual([receipt["store"] for receipt in batch["receipts"]], ["店A", "店B"])
+        self.assertEqual(batch["receipts"][0]["total"], 100)
+        self.assertEqual(len(batch["receipts"][0]["items"]), 1)
+        # 空の配列や、レシートではない返事は、これまでどおり「レシートなし」。
+        self.assertEqual(normalize_receipt_batch([]), {"receipts": []})
+        self.assertEqual(normalize_receipt_batch("なし"), {"receipts": []})
 
 
 class LoginRecordTests(unittest.TestCase):

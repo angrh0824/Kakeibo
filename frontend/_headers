@@ -1,0 +1,9 @@
+# Cloudflare で配信するときに付ける応答ヘッダー（GitHub Pages では使われません）。
+# 読み込めるスクリプトや通信先の制限（CSP）の本体は index.html の <meta> にあります。
+# ここには <meta> では指定できないものだけを書き、同じ内容を二重に管理しないようにしています。
+/*
+  Content-Security-Policy: frame-ancestors 'none'
+  X-Frame-Options: DENY
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=31536000

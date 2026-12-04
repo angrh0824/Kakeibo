@@ -19,3 +19,6 @@ Thumbs.db
 
 # Codexの一時添付ファイル（公開リポジトリへ含めない）
 .codex-remote-attachments/
+
+# Cloudflare の配信ツール（wrangler）の作業フォルダー。アカウント情報を含むため公開しない
+.wrangler/

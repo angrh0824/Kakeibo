@@ -1,7 +1,10 @@
 (() => {
     'use strict';
 
+    // 全アカウントの一覧を読んだ時刻。この時間内なら、設定画面を描き直しても読み直さない。
+    const ADMIN_USERS_FRESH_MS = 60000;
     let initialized = false;
+    let adminUsersLoadedAt = 0;
 
     function esc(value) {
         return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -91,10 +94,8 @@
         }
     }
 
-    function renderAdmin(requestPayload, userPayload) {
+    function renderRequests(requestPayload) {
         const requests = Array.isArray(requestPayload.requests) ? requestPayload.requests : [];
-        const users = Array.isArray(userPayload.users) ? userPayload.users : [];
-        const current = window.KakeiboAuth?.getUser?.() || {};
         updateAdminBadge(requests.length);
         const requestContainer = document.getElementById('admin-signup-requests');
         if (requestContainer) {
@@ -107,6 +108,11 @@
                     <div class="access-item-actions"><button class="btn btn-primary" type="button" data-approve-user="${esc(request.subject)}">承認する</button></div>
                 </div>`).join('') || empty('承認待ちの申請はありません。');
         }
+    }
+
+    function renderUsers(userPayload) {
+        const users = Array.isArray(userPayload.users) ? userPayload.users : [];
+        const current = window.KakeiboAuth?.getUser?.() || {};
         const userContainer = document.getElementById('admin-user-list');
         if (userContainer) {
             userContainer.innerHTML = users.map(account => {
@@ -127,21 +133,46 @@
         }
     }
 
-    async function loadAdmin({ announce = false } = {}) {
+    // 管理者かどうかを確かめ、管理者用カードの表示を切り替える。
+    function showAdminCard() {
         const user = window.KakeiboAuth?.getUser?.();
         const card = document.getElementById('platform-admin-card');
         if (!user?.is_admin) {
             if (card) card.hidden = true;
             updateAdminBadge(0);
-            return;
+            return false;
         }
         if (card) card.hidden = false;
+        return true;
+    }
+
+    // ログイン直後は「承認待ちの件数」だけを確かめる。
+    // 全アカウントの一覧は利用者の数だけ読み込みが増えるため、設定画面を開いたときに読む。
+    async function loadAdminRequests({ announce = false } = {}) {
+        if (!showAdminCard()) return;
+        try {
+            const requests = await window.KakeiboShared.requestJson('/admin/signup-requests');
+            renderRequests(requests);
+            if (announce && requests.count > 0) notify(`${requests.count}件の新しい利用申請があります`, '🔔');
+        } catch (error) {
+            console.error('管理者通知を確認できませんでした。', error);
+        }
+    }
+
+    async function loadAdmin({ announce = false, force = false } = {}) {
+        if (!showAdminCard()) return;
+        // 設定画面は描き直すたびにここを通る。読んだばかりの一覧は読み直さない。
+        const usersFresh = !force && adminUsersLoadedAt > 0 && Date.now() - adminUsersLoadedAt < ADMIN_USERS_FRESH_MS;
         try {
             const [requests, users] = await Promise.all([
                 window.KakeiboShared.requestJson('/admin/signup-requests'),
-                window.KakeiboShared.requestJson('/admin/users')
+                usersFresh ? Promise.resolve(null) : window.KakeiboShared.requestJson('/admin/users')
             ]);
-            renderAdmin(requests, users);
+            renderRequests(requests);
+            if (users) {
+                renderUsers(users);
+                adminUsersLoadedAt = Date.now();
+            }
             if (announce && requests.count > 0) notify(`${requests.count}件の新しい利用申請があります`, '🔔');
         } catch (error) {
             console.error('管理者通知を確認できませんでした。', error);
@@ -217,7 +248,7 @@
             event.target.disabled = true;
             try {
                 await window.KakeiboShared.requestJson(path, { method: 'POST' });
-                await loadAdmin();
+                await loadAdmin({ force: true });
                 notify(action === 'approve' ? '利用申請を承認しました' : action === 'ban' ? 'アカウントをBANしました' : 'BANを解除しました');
             } catch (error) {
                 notify(error instanceof Error ? error.message : '管理者操作を完了できませんでした', '⚠️');
@@ -229,11 +260,17 @@
 
     window.KakeiboAccess = { load, loadAdmin };
     document.addEventListener('DOMContentLoaded', initialize);
-    window.addEventListener('kakeibo:authenticated', () => loadAdmin({ announce: true }));
+    window.addEventListener('kakeibo:authenticated', () => {
+        adminUsersLoadedAt = 0;
+        loadAdminRequests({ announce: true });
+    });
     window.addEventListener('kakeibo:household-changed', () => {
         if (typeof window.clearInMemoryData === 'function') window.clearInMemoryData();
         if (typeof window.loadSharedData === 'function') window.loadSharedData({ force: true });
         load();
     });
-    window.addEventListener('kakeibo:signed-out', () => updateAdminBadge(0));
+    window.addEventListener('kakeibo:signed-out', () => {
+        adminUsersLoadedAt = 0;
+        updateAdminBadge(0);
+    });
 })();

@@ -169,7 +169,9 @@ def reassign_category(household_id: str, change: CategoryReassign, user: Authent
         batch = client.batch()
         pending_writes = 0
         affected_receipts = 0
+        scanned_receipts = 0
         for snapshot in _receipts_collection(household_id).stream():
+            scanned_receipts += 1
             data = snapshot.to_dict() or {}
             items = list(data.get("items") or [])
             changed = False
@@ -194,7 +196,7 @@ def reassign_category(household_id: str, change: CategoryReassign, user: Authent
             batch.commit()
 
         saved = save_household_settings(household_id, next_settings, user)
-        return {"settings": saved, "affected_receipts": affected_receipts}
+        return {"settings": saved, "affected_receipts": affected_receipts, "scanned_receipts": scanned_receipts}
     except SharedStorageError:
         raise
     except Exception as exc:

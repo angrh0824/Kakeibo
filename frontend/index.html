@@ -17,10 +17,10 @@
     <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
     <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="css/style.css?v=20261122-1">
-    <link rel="stylesheet" href="css/billing.css?v=20261122-1">
-    <script src="js/config.js?v=20261122-1"></script>
-    <script src="js/boot.js?v=20261122-1"></script>
+    <link rel="stylesheet" href="css/style.css?v=20261204-2">
+    <link rel="stylesheet" href="css/billing.css?v=20261204-2">
+    <script src="js/config.js?v=20261204-2"></script>
+    <script src="js/boot.js?v=20261204-2"></script>
     <!-- グラフ部品は描画を止めないよう後から読み込む。中身が改ざんされていれば読み込まない（integrity）。 -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" integrity="sha384-JUh163oCRItcbPme8pYnROHQMC6fNKTBWtRG3I3I0erJkzNgL7uxKlNwcrcFKeqF" crossorigin="anonymous" defer></script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
@@ -389,33 +389,22 @@
                     <article class="card household-billing-card" id="household-billing-card" hidden>
                         <header class="card-header billing-card-header">
                             <div>
-                                <h2>利用料金と未精算残高</h2>
-                                <p class="card-description">AI読み取りとクラウドの実費の目安です。</p>
+                                <h2>利用状況</h2>
+                                <p class="card-description">この家計簿のAI読み取りの枚数と、運営にかかっている費用の目安です。利用料の請求はありません。</p>
                             </div>
-                            <input class="form-input billing-month-input" id="billing-period" type="month" aria-label="利用料金の対象月">
+                            <input class="form-input billing-month-input" id="billing-period" type="month" aria-label="利用状況の対象月">
                         </header>
-                        <div class="billing-hero">
-                            <div>
-                                <p class="billing-hero-label">選択月の精算目安</p>
-                                <p class="billing-hero-value" id="billing-payment-amount">¥0</p>
-                                <p class="billing-hero-note">概算原価と運営協力分の合計です。支払いは任意で、1円単位に切り上げています。</p>
-                            </div>
-                            <div class="billing-cost-pair">
-                                <span>概算原価<strong id="billing-base-cost">¥0</strong></span>
-                                <span>運営協力分<strong id="billing-service-fee">¥0</strong></span>
-                            </div>
+                        <div class="billing-stats">
+                            <div><span>選択月のAI読み取り</span><strong id="billing-images-read">0枚</strong></div>
+                            <div><span>選択月の運営費の目安</span><strong id="billing-base-cost">¥0</strong></div>
                         </div>
-                        <div class="billing-balance-summary">
-                            <div><span>累積未精算残高</span><strong id="billing-outstanding-balance">¥0</strong></div>
-                            <div><span>これまでの利用料金合計</span><strong id="billing-total-charges">¥0</strong></div>
-                        </div>
-                        <div class="billing-limit-panel">
+                        <div class="billing-limit-panel" id="billing-limit-panel" hidden>
                             <div class="billing-limit-copy">
-                                <span id="billing-limit-label">累積利用上限 ¥0</span>
-                                <span id="billing-limit-remaining">残り ¥0</span>
+                                <span id="billing-limit-label">1か月の上限 0枚</span>
+                                <span id="billing-limit-remaining">残り 0枚</span>
                             </div>
                             <div class="billing-progress"><span id="billing-limit-progress"></span></div>
-                            <p class="settings-help" id="billing-limit-message">利用状況を読み込み中...</p>
+                            <p class="settings-help" id="billing-limit-message"></p>
                         </div>
                         <div class="billing-breakdown">
                             <div><span>AI / OpenRouter</span><strong id="billing-cost-ai">¥0</strong></div>
@@ -424,15 +413,8 @@
                             <div><span>画像ストレージ</span><strong id="billing-cost-storage">¥0</strong></div>
                         </div>
                         <div class="billing-usage-chips" id="billing-usage-chips"></div>
-                        <div class="paypay-panel" id="paypay-panel">
-                            <div class="paypay-copy">
-                                <span class="paypay-mark" aria-hidden="true">P</span>
-                                <div><strong>PayPayで任意精算</strong><p id="paypay-recipient">支払先を確認中...</p></div>
-                            </div>
-                            <img id="paypay-qr-image" class="paypay-qr-image" alt="PayPay支払いQRコード" hidden>
-                            <p class="settings-help" id="paypay-qr-empty">QRコードは管理者が登録すると表示されます。</p>
-                        </div>
                         <p class="billing-estimate-note" id="billing-estimate-note"></p>
+                        <p class="settings-help" id="billing-load-message" hidden></p>
                     </article>
 
                     <article class="card platform-admin-card" id="platform-admin-card" hidden>
@@ -452,27 +434,19 @@
                     <article class="card platform-billing-card" id="platform-billing-card" hidden>
                         <header class="card-header billing-card-header">
                             <div>
-                                <h2>全家計簿の料金と利用上限</h2>
-                                <p class="card-description">管理者だけに表示されます。</p>
+                                <h2>全家計簿の利用状況と読み取り上限</h2>
+                                <p class="card-description">管理者だけに表示されます。費用は公開単価から計算した目安で、利用者への請求はありません。</p>
                             </div>
-                            <input class="form-input billing-month-input" id="admin-billing-period" type="month" aria-label="管理料金の対象月">
+                            <input class="form-input billing-month-input" id="admin-billing-period" type="month" aria-label="全家計簿の利用状況の対象月">
                         </header>
                         <div class="admin-billing-total">
-                            <span>選択月の概算原価<strong id="admin-billing-base-total">¥0</strong></span>
-                            <span>選択月の精算目安<strong id="admin-billing-payment-total">¥0</strong></span>
-                            <span>全家計簿の未精算残高<strong id="admin-billing-outstanding-total">¥0</strong></span>
+                            <span>選択月の費用の目安<strong id="admin-billing-base-total">¥0</strong></span>
+                            <span>選択月のAI読み取り<strong id="admin-billing-images-total">0枚</strong></span>
+                            <span>家計簿の数<strong id="admin-billing-household-count">0件</strong></span>
                         </div>
-                        <form class="billing-qr-upload" id="billing-qr-upload-form">
-                            <div>
-                                <strong>PayPay QRコード</strong>
-                                <p class="settings-help">非公開のCloud Storageに保存され、家計簿のオーナーにだけ表示されます。</p>
-                            </div>
-                            <label class="btn btn-secondary" for="billing-qr-file">QR画像を選択</label>
-                            <input id="billing-qr-file" type="file" accept="image/*" hidden>
-                            <button class="btn btn-primary" type="submit">QRを登録</button>
-                        </form>
+                        <p class="settings-help admin-billing-help" id="admin-billing-help" hidden>「月の読み取り上限」は、その家計簿のメンバー全員が1か月にAIで読み取れる写真の合計です。空欄にして保存すると、標準の枚数に戻ります。</p>
                         <div class="admin-billing-list" id="admin-billing-list">
-                            <p class="settings-help">料金情報を読み込み中...</p>
+                            <p class="settings-help">利用状況を読み込み中...</p>
                         </div>
                     </article>
 
@@ -495,6 +469,21 @@
                             </button>
                         </div>
                         <p class="storage-status" id="storage-status">Google Cloudの共有データを確認中...</p>
+                    </article>
+
+                    <article class="card support-card" id="support-card" hidden>
+                        <header class="card-header">
+                            <div>
+                                <h2>このアプリを応援する</h2>
+                                <p class="card-description">このアプリは無料で使えます。サーバーとAIの費用は運営者が負担しています。よろしければ、お好きな金額で応援をお願いします。応援しなくても、使える機能は変わりません。</p>
+                            </div>
+                        </header>
+                        <div class="support-actions">
+                            <a class="btn btn-secondary" id="support-link" target="_blank" rel="noopener noreferrer">
+                                <span>応援ページを開く</span>
+                            </a>
+                        </div>
+                        <p class="settings-help" id="support-destination"></p>
                     </article>
                 </div>
             </section>
@@ -595,7 +584,6 @@
                     <span class="record-option-copy"><strong>手入力</strong><span>現金払い・家賃・サブスクなど</span></span>
                 </button>
             </div>
-            <p class="sheet-note" id="record-sheet-note" hidden></p>
             <button type="button" class="btn btn-secondary btn-block" data-close-sheet>閉じる</button>
         </div>
     </div>
@@ -906,11 +894,12 @@
     <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
     <!-- 順番どおりに、ページを読み終えてから実行する（グラフ部品より後に動かすため defer をそろえる）。 -->
-    <script src="js/auth.js?v=20261122-1" defer></script>
-    <script src="js/shared-data.js?v=20261122-1" defer></script>
-    <script src="js/household-settings.js?v=20261122-1" defer></script>
-    <script src="js/app.js?v=20261122-1" defer></script>
-    <script src="js/access-management.js?v=20261122-1" defer></script>
-    <script src="js/billing.js?v=20261122-1" defer></script>
+    <script src="js/auth.js?v=20261204-2" defer></script>
+    <script src="js/shared-data.js?v=20261204-2" defer></script>
+    <script src="js/household-settings.js?v=20261204-2" defer></script>
+    <script src="js/local-store.js?v=20261204-2" defer></script>
+    <script src="js/app.js?v=20261204-2" defer></script>
+    <script src="js/access-management.js?v=20261204-2" defer></script>
+    <script src="js/billing.js?v=20261204-2" defer></script>
 </body>
 </html>

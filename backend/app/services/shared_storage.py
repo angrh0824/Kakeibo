@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import logging
 import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
+from google.api_core.exceptions import NotFound
 from google.cloud import firestore
 
 from app.auth import AuthenticatedUser
@@ -21,6 +22,14 @@ HOUSEHOLDS = "households"
 COLLECTION_NAME = "receipts"
 LEGACY_COLLECTION_NAME = "receipts"
 MIGRATION_DOCUMENT = "legacy-receipts-to-households-v1"
+# 削除した記録の「消した印」。前回の同期以降に消えた記録を、端末へ伝えるために残す。
+TOMBSTONE_COLLECTION_NAME = "receipt_tombstones"
+# 次回の同期の起点は、実際の時刻より少し前にする。書き込みの時刻が付いてから読めるようになるまでの
+# わずかな時間差や時計のずれで、変更を取りこぼさないため（重なった分は同じ内容を上書きするだけ）。
+SYNC_SAFETY_MARGIN = timedelta(minutes=5)
+# 「消した印」を残す期間と、差分での同期を認める起点の古さ。起点がこれより古い端末は全件を読み直す。
+TOMBSTONE_RETENTION = timedelta(days=400)
+SYNC_MAX_CURSOR_AGE = timedelta(days=365)
 _client: Optional[firestore.Client] = None
 _client_lock = threading.Lock()
 _migration_lock = threading.Lock()
@@ -55,6 +64,47 @@ def _receipts_collection(household_id: str) -> Any:
     if not household_id:
         raise SharedStorageError("家計簿が選択されていません。")
     return _firestore_client().collection(HOUSEHOLDS).document(household_id).collection(COLLECTION_NAME)
+
+
+def _tombstones_collection(household_id: str) -> Any:
+    if not household_id:
+        raise SharedStorageError("家計簿が選択されていません。")
+    return (
+        _firestore_client()
+        .collection(HOUSEHOLDS)
+        .document(household_id)
+        .collection(TOMBSTONE_COLLECTION_NAME)
+    )
+
+
+def new_sync_cursor(now: Optional[datetime] = None) -> str:
+    """The starting point a device should send on its next sync.
+
+    Take it BEFORE reading, so anything written while the read is running is
+    picked up by the next sync.
+    """
+    moment = now or datetime.now(timezone.utc)
+    return (moment - SYNC_SAFETY_MARGIN).isoformat()
+
+
+def parse_sync_cursor(value: str, now: Optional[datetime] = None) -> Optional[datetime]:
+    """Return the starting point for a changes-only sync, or None when a full read is needed."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    moment = now or datetime.now(timezone.utc)
+    if parsed > moment:
+        # 未来の時刻を起点にすると、それまでの変更をすべて取りこぼす。全件を読み直させる。
+        return None
+    if moment - parsed > SYNC_MAX_CURSOR_AGE:
+        return None
+    return parsed
 
 
 def _audit_user(user: AuthenticatedUser) -> Dict[str, str]:
@@ -130,6 +180,29 @@ def list_receipts(household_id: str) -> List[Dict[str, Any]]:
         raise SharedStorageError("選択中の家計簿を読み込めませんでした。") from exc
 
 
+def list_receipt_changes(household_id: str, since: datetime) -> Dict[str, Any]:
+    """Receipts written after ``since`` and the ids of receipts deleted after it.
+
+    The cost follows the number of changes, not the size of the household's history:
+    a household where nothing changed costs two small queries however many receipts it has.
+    """
+    try:
+        ensure_legacy_family_migrated(household_id)
+        changed_query = _receipts_collection(household_id).where("updated_at", ">", since)
+        receipts = [_receipt_from_snapshot(snapshot) for snapshot in changed_query.stream()]
+        deleted_query = _tombstones_collection(household_id).where("deleted_at", ">", since)
+        # いま実在する記録は「消えた」と伝えない（全件を読んだ端末と、変わった分だけ読んだ端末とで結果を食い違わせない）。
+        changed_ids = {receipt.get("id") for receipt in receipts}
+        deleted_ids = [snapshot.id for snapshot in deleted_query.stream() if snapshot.id not in changed_ids]
+        receipts.sort(key=lambda receipt: str(receipt.get("date") or ""), reverse=True)
+        return {"receipts": receipts, "deleted_ids": deleted_ids}
+    except SharedStorageError:
+        raise
+    except Exception as exc:
+        logger.error("Firestore receipt change listing failed", exc_info=True)
+        raise SharedStorageError("選択中の家計簿の変更を読み込めませんでした。") from exc
+
+
 def get_receipt(household_id: str, receipt_id: str) -> Dict[str, Any]:
     try:
         ensure_legacy_family_migrated(household_id)
@@ -185,8 +258,17 @@ def update_receipt(household_id: str, receipt_id: str, payload: ReceiptWrite, us
             "updated_at": firestore.SERVER_TIMESTAMP,
             "updated_by": _audit_user(user),
         })
-        document.set(data, merge=True)
-        return _receipt_from_snapshot(document.get())
+        try:
+            # update は「その記録がいまも存在すること」を条件に書き込む。読んでから書くまでの間に
+            # ほかの端末が削除していた場合に、消えた記録を作り直してしまわないようにする。
+            document.update(data)
+        except NotFound as exc:
+            raise ReceiptNotFoundError("レシートが見つかりません。") from exc
+        saved = document.get()
+        if not saved.exists:
+            # 書き込んだ直後に、ほかの端末が削除した。中身のない記録を返さず、「見つからない」と答える。
+            raise ReceiptNotFoundError("レシートが見つかりません。")
+        return _receipt_from_snapshot(saved)
     except SharedStorageError:
         raise
     except Exception as exc:
@@ -219,7 +301,15 @@ def delete_receipt(household_id: str, receipt_id: str) -> Dict[str, Any]:
         if not snapshot.exists:
             raise ReceiptNotFoundError("レシートが見つかりません。")
         receipt = _receipt_from_snapshot(snapshot)
-        document.delete()
+        # 記録の削除と「消した印」は必ず同時に書く。片方だけ成功すると、
+        # ほかの端末にいつまでも消えた記録が残ってしまう。
+        batch = _firestore_client().batch()
+        batch.delete(document)
+        batch.set(_tombstones_collection(household_id).document(receipt_id), {
+            "deleted_at": firestore.SERVER_TIMESTAMP,
+            "expire_at": datetime.now(timezone.utc) + TOMBSTONE_RETENTION,
+        })
+        batch.commit()
 
         image_deleted = False
         image_storage = receipt.get("image_storage") or {}
@@ -237,14 +327,20 @@ def delete_receipt(household_id: str, receipt_id: str) -> Dict[str, Any]:
         raise SharedStorageError("レシートを削除できませんでした。") from exc
 
 
-def update_item_master(household_id: str, payload: ItemMasterUpdate, user: AuthenticatedUser) -> int:
+def update_item_master(household_id: str, payload: ItemMasterUpdate, user: AuthenticatedUser) -> Dict[str, int]:
+    """Rename an item (and set its category) across all receipts.
+
+    Returns how many receipts were changed and how many were read to find them.
+    """
     try:
         ensure_legacy_family_migrated(household_id)
         client = _firestore_client()
         batch = client.batch()
         pending_writes = 0
         affected_receipts = 0
+        scanned_receipts = 0
         for snapshot in _receipts_collection(household_id).stream():
+            scanned_receipts += 1
             data = snapshot.to_dict() or {}
             items = list(data.get("items") or [])
             changed = False
@@ -268,7 +364,7 @@ def update_item_master(household_id: str, payload: ItemMasterUpdate, user: Authe
                 pending_writes = 0
         if pending_writes:
             batch.commit()
-        return affected_receipts
+        return {"affected_receipts": affected_receipts, "scanned_receipts": scanned_receipts}
     except SharedStorageError:
         raise
     except Exception as exc:

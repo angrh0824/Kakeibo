@@ -14,6 +14,9 @@
     let googleInitialized = false;
     let googleButtonRendered = false;
     let currentUser = null;
+    // この画面（タブ）が表示している家計簿。ログインの期限切れでは消さない（ログインし直したときに同じ家計簿へ戻すため）。
+    // 消すのは、ログアウトしたときと、利用できなくなったときだけ。
+    let shownHouseholdId = '';
     let authViewportFrame = 0;
     let refreshTimer = 0;
     let autoSignInTimer = 0;
@@ -83,12 +86,26 @@
         }
     }
 
+    // 通信の宛先にする家計簿。この画面（タブ）が表示している家計簿を使う。
+    // 端末に覚えさせた「前回選んだ家計簿」は同じブラウザーのすべてのタブで共有されるので、それを宛先にすると、
+    // 別のタブで家計簿を切り替えたときに、この画面の記録が切り替え先の家計簿へ保存されてしまう。
+    // 覚えさせた家計簿を使うのは、ログインの確認が済む前（開いた直後）と、ログアウトや利用停止のあとだけ。
+    // ログインの期限が切れただけのときは、表示していた家計簿のまま（ログインし直すと同じ家計簿に戻る）。
     function getHouseholdId() {
+        const shown = String(currentUser?.household?.id || shownHouseholdId || '').trim();
+        if (shown) return shown;
         try {
-            return String(localStorage.getItem(HOUSEHOLD_KEY) || currentUser?.household?.id || '').trim();
+            return String(localStorage.getItem(HOUSEHOLD_KEY) || '').trim();
         } catch (_) {
-            return String(currentUser?.household?.id || '').trim();
+            return '';
         }
+    }
+
+    // 次に開いたときに表示する家計簿として、端末に覚えさせる。
+    function rememberHousehold(user) {
+        try {
+            if (user?.household?.id) localStorage.setItem(HOUSEHOLD_KEY, user.household.id);
+        } catch (_) { /* noop */ }
     }
 
     function normalizeDetail(detail, fallback) {
@@ -195,6 +212,13 @@
         setAutoStatus('');
     }
 
+    // サーバーが「このアカウントでは利用できない」（403）と答えたときに知らせる。
+    // 受け取った側（app.js）が、この端末に残した家計簿の記録を消す。
+    function notifyAccessLost() {
+        shownHouseholdId = '';
+        window.dispatchEvent(new CustomEvent('kakeibo:access-lost'));
+    }
+
     function clearSession() {
         remove(TOKEN_KEY);
         remove(USER_KEY);
@@ -210,9 +234,7 @@
             households: Array.isArray(payload.households) ? payload.households : [],
         };
         currentUser = user;
-        try {
-            if (user.household?.id) localStorage.setItem(HOUSEHOLD_KEY, user.household.id);
-        } catch (_) { /* noop */ }
+        shownHouseholdId = String(user.household?.id || '');
         write(USER_KEY, JSON.stringify(user));
         if (user.email) write(LAST_LOGIN_KEY, JSON.stringify({ email: user.email, at: Date.now() }));
         return user;
@@ -265,10 +287,13 @@
             write(TOKEN_KEY, token);
             scheduleRefresh(token);
             const refreshedSameUser = previousSubject && previousSubject === user.subject && document.body.classList.contains('authenticated');
+            // 裏での更新では、覚えさせた家計簿を書き換えない（別のタブで最後に選んだ家計簿を、次に開いたときに表示する）。
+            if (!refreshedSameUser) rememberHousehold(user);
             hideGate(user);
             // 裏での更新なら画面はそのまま（離れていた間の変更だけ読み込む）。初回ログインやアカウント変更のときは読み込み直す。
             window.dispatchEvent(new CustomEvent(refreshedSameUser ? 'kakeibo:token-refreshed' : 'kakeibo:authenticated', { detail: user }));
         } catch (error) {
+            if (error?.status === 403) notifyAccessLost();
             clearSession();
             setAutoStatus('');
             showGate(error instanceof Error ? error.message : 'ログインを確認できませんでした。');
@@ -387,6 +412,7 @@
         const token = getToken();
         if (!token) throw new Error('もう一度ログインしてください。');
         const user = await validateToken(token, String(householdId || ''));
+        rememberHousehold(user);
         hideGate(user);
         window.dispatchEvent(new CustomEvent('kakeibo:household-changed', { detail: user }));
         return user;
@@ -409,6 +435,7 @@
         }
         try {
             const user = await validateToken(token);
+            rememberHousehold(user);
             scheduleRefresh(token);
             hideGate(user);
             window.dispatchEvent(new CustomEvent('kakeibo:authenticated', { detail: user }));
@@ -421,6 +448,7 @@
                 }, { once: true });
                 return;
             }
+            if (error.status === 403) notifyAccessLost();
             clearSession();
             showGate(error.status === 401 ? '' : (error instanceof Error ? error.message : 'ログインの有効期限が切れました。'));
             if (error.status === 401) tryAutoSignIn();
@@ -431,11 +459,59 @@
         initializeAuthViewport();
         document.getElementById('btn-sign-out')?.addEventListener('click', () => {
             clearSession();
+            shownHouseholdId = '';
             remove(LAST_LOGIN_KEY);
             // ログアウトした直後に自動でまたログインしないようにする。
             window.google?.accounts?.id?.disableAutoSelect();
             window.dispatchEvent(new CustomEvent('kakeibo:signed-out'));
             showGate('ログアウトしました。');
+        });
+        // 同じブラウザーの別のタブ（画面）で、ログアウトをはさまずに別のアカウントでログインしたら、この画面はログアウトする。
+        // そうしないと、この画面には前の人の記録が出たまま、次に保存した記録が次の人のログインで送られ、次の人の家計簿に入ってしまう。
+        // 「前回ログインした人」の控えのメールアドレスが、この画面の人と違うものに変わったことを合図にする
+        // （同じ人のログインの更新では時刻だけが変わるので、何もしない）。
+        window.addEventListener('storage', event => {
+            if (!currentUser || event.key !== LAST_LOGIN_KEY || !event.newValue) return;
+            let email = '';
+            try { email = String(JSON.parse(event.newValue)?.email || ''); } catch (_) { /* 読めない控えは無視する */ }
+            const mine = String(currentUser.email || '');
+            if (!email || !mine || email.trim().toLowerCase() === mine.trim().toLowerCase()) return;
+            // 端末に保存してあるログイン情報には触れない（いまログインしている次の人のもの）。
+            window.clearTimeout(refreshTimer);
+            setSidebarUser(null);
+            currentUser = null;
+            // ログアウトと同じく、この画面が表示していた家計簿も忘れる（次のログインは「次に開いたときに表示する家計簿」から始める）。
+            shownHouseholdId = '';
+            window.dispatchEvent(new CustomEvent('kakeibo:signed-out', { detail: { otherAccount: true } }));
+            showGate('別の画面で別のアカウントに切り替えたため、この画面はログアウトしました。もう一度ログインしてください。');
+        });
+        // 同じブラウザーの別のタブ（画面）でログアウトしたら、この画面もログアウトする。
+        // そうしないと、この画面に記録が出たままになり、消したはずの端末の記録をこの画面が書き戻してしまう。
+        // 「前回ログインした人」の控えを消すのはログアウトのときだけなので、それを合図にする
+        // （ログインの期限切れでは消えないので、期限切れをログアウトと取り違えない）。
+        const signOutThisTab = (message = '別の画面でログアウトしたため、この画面もログアウトしました。') => {
+            // 端末に保存してあるログイン情報には触れない（ログアウトした側が、もう消している。この画面が眠っていて
+            // 知らせが遅れて届き、その間に次の人がログインしていた場合に、その人のログイン情報を消さないため）。
+            window.clearTimeout(refreshTimer);
+            currentUser = null;
+            shownHouseholdId = '';
+            setSidebarUser(null);
+            window.dispatchEvent(new CustomEvent('kakeibo:signed-out'));
+            showGate(message);
+        };
+        window.addEventListener('storage', event => {
+            if (!currentUser) return;
+            if (event.key !== LAST_LOGIN_KEY || event.newValue !== null || event.oldValue === null) return;
+            signOutThisTab();
+        });
+        // 「戻る」で前の表示がそのまま戻ってきたとき（ブラウザーが画面を丸ごと取っておく仕組み）は、
+        // 取っておかれていた間のログアウトの合図がこの画面に届いていない。戻ってきた時点で控えを確かめ、
+        // 消えている（ログアウト済み）か、別の人に替わっていたら、この画面もログアウトする。
+        window.addEventListener('pageshow', event => {
+            if (!event.persisted || !currentUser?.email) return;
+            const stored = lastLogin()?.email;
+            if (stored === currentUser.email) return;
+            signOutThisTab(stored ? '別の画面で別のアカウントに切り替えたため、この画面はログアウトしました。もう一度ログインしてください。' : undefined);
         });
         document.addEventListener('visibilitychange', refreshIfNeeded);
         window.addEventListener('focus', refreshIfNeeded);
@@ -452,6 +528,13 @@
         enabled,
         getToken,
         getUser: () => currentUser,
+        // ログインの確認が終わる前でも、保存してあるログイン情報から利用者を特定する
+        // （この端末に保存した記録の持ち主と照らし合わせるために使う）。
+        getSubject() {
+            if (currentUser?.subject) return String(currentUser.subject);
+            const payload = decodePayload(getToken());
+            return payload && payload.sub ? String(payload.sub) : '';
+        },
         getHouseholdId,
         selectHousehold,
         getAuthorizationHeaders() {
@@ -462,8 +545,9 @@
             if (householdId) headers['X-Household-ID'] = householdId;
             return headers;
         },
-        handleUnauthorized(message = 'ログインの有効期限が切れました。もう一度ログインしてください。') {
+        handleUnauthorized(message = 'ログインの有効期限が切れました。もう一度ログインしてください。', status = 0) {
             const expired = !getToken();
+            if (!expired && status === 403) notifyAccessLost();
             clearSession();
             // 期限切れなら、まず自動ログインで静かに戻す。権限がない場合は理由を表示する。
             showGate(expired ? '' : normalizeDetail(message, 'このGoogleアカウントでは利用できません。'));

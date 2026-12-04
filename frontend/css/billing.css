@@ -1,24 +1,11 @@
-/* 利用料金・精算・管理者向けの料金管理 */
+/* 利用状況（AI読み取りの枚数・費用の目安）、管理者向けの全家計簿の一覧、応援リンク */
 .billing-card-header { gap: 16px; }
 .billing-month-input { width: 160px; min-width: 0; flex: 0 0 auto; }
 
-.billing-hero {
-    display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
-    margin-bottom: 16px; padding: 20px; border-radius: var(--radius-lg); background: var(--surface-2);
-}
-.billing-hero-label, .billing-hero-note { color: var(--ink-2); font-size: 12px; line-height: 1.6; }
-.billing-hero-value { margin: 2px 0 6px; font-size: clamp(34px, 5vw, 44px); font-weight: 700; line-height: 1.1; }
-.billing-cost-pair { display: grid; gap: 8px; min-width: 210px; }
-.billing-cost-pair span, .admin-billing-total span {
-    display: flex; align-items: center; justify-content: space-between; gap: 20px;
-    color: var(--ink-2); font-size: 13px;
-}
-.billing-cost-pair strong, .admin-billing-total strong { color: var(--ink); font-size: 15px; font-variant-numeric: tabular-nums; }
-
-.billing-balance-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-.billing-balance-summary div { display: grid; gap: 4px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius-md); }
-.billing-balance-summary span { color: var(--ink-2); font-size: 12px; }
-.billing-balance-summary strong { font-size: 22px; font-variant-numeric: tabular-nums; }
+.billing-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.billing-stats div { display: grid; gap: 4px; padding: 16px; border-radius: var(--radius-lg); background: var(--surface-2); }
+.billing-stats span { color: var(--ink-2); font-size: 12px; }
+.billing-stats strong { font-size: clamp(26px, 4vw, 32px); font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
 
 .billing-limit-panel { padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius-md); }
 .billing-limit-copy { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -34,62 +21,53 @@
 .billing-breakdown span { color: var(--ink-2); font-size: 12px; }
 .billing-breakdown strong { font-size: 16px; font-variant-numeric: tabular-nums; }
 
-.billing-usage-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+.billing-usage-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .billing-usage-chips span { padding: 4px 10px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); font-size: 12px; }
-
-.paypay-panel {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius-md);
-}
-.paypay-copy { display: flex; align-items: center; gap: 12px; }
-.paypay-copy p { margin-top: 2px; color: var(--ink-2); font-size: 12px; }
-.paypay-mark {
-    display: grid; place-items: center; flex: 0 0 auto; width: 36px; height: 36px; border-radius: 10px;
-    background: #ff0033; color: #fff; font-weight: 800;
-}
-.paypay-qr-image { width: 128px; height: 128px; padding: 6px; object-fit: contain; border-radius: 12px; background: #fff; }
 .billing-estimate-note { margin-top: 12px; color: var(--ink-3); font-size: 12px; line-height: 1.6; }
 
-.admin-billing-total { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 16px; }
-.admin-billing-total span { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-md); }
-.billing-qr-upload {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
-    margin-bottom: 16px; padding: 14px; border-radius: var(--radius-md); background: var(--surface-2);
+/* 読み込めなかったときは、数字を出さずに説明だけを見せる。 */
+.household-billing-card.is-unavailable .billing-stats,
+.household-billing-card.is-unavailable .billing-limit-panel,
+.household-billing-card.is-unavailable .billing-breakdown,
+.household-billing-card.is-unavailable .billing-usage-chips,
+.household-billing-card.is-unavailable .billing-estimate-note { display: none; }
+
+.admin-billing-total { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.admin-billing-total span {
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-md);
+    color: var(--ink-2); font-size: 13px;
 }
-.billing-qr-upload strong { font-size: 14px; }
+.admin-billing-total strong { color: var(--ink); font-size: 15px; font-variant-numeric: tabular-nums; }
+.admin-billing-help { margin-bottom: 12px; }
 .admin-billing-list { display: grid; gap: 8px; }
 .admin-billing-item {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.3fr); align-items: center; gap: 14px;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 14px;
     padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-md);
 }
 .admin-billing-item[data-status="blocked"] { border-color: var(--critical); }
 .admin-billing-item[data-status="warning"] { border-color: var(--warning); }
 .admin-billing-main, .admin-billing-money { display: grid; gap: 2px; min-width: 0; }
 .admin-billing-main strong { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
-.admin-billing-main span, .admin-billing-money small, .admin-billing-money > span { color: var(--ink-3); font-size: 12px; }
+.admin-billing-main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-billing-main span, .admin-billing-money > span { color: var(--ink-3); font-size: 12px; }
 .admin-billing-money { min-width: 100px; text-align: right; font-variant-numeric: tabular-nums; }
-.admin-billing-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; gap: 8px; }
+.admin-billing-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
 .admin-billing-field { display: grid; gap: 4px; min-width: 0; }
 .admin-billing-field span { color: var(--ink-3); font-size: 11px; }
 .admin-billing-field .form-input { min-height: 38px; padding: 6px 10px; font-size: 14px; }
 .admin-billing-actions { display: flex; gap: 6px; }
 .admin-billing-actions .btn { min-height: 38px; padding: 0 12px; font-size: 13px; }
-.admin-limit-control { display: grid; grid-template-columns: auto 110px auto; align-items: center; gap: 7px; }
-.admin-limit-control label { color: var(--ink-3); font-size: 12px; }
-.admin-limit-control .form-input { width: 110px; min-height: 38px; }
+.admin-billing-actions .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+
+.support-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 
 @media (max-width: 899px) {
-    .billing-hero { align-items: stretch; flex-direction: column; padding: 16px; }
-    .billing-cost-pair { min-width: 0; }
     .billing-breakdown { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .billing-balance-summary, .admin-billing-total { grid-template-columns: minmax(0, 1fr); }
-    .paypay-panel { align-items: flex-start; flex-direction: column; }
-    .paypay-qr-image { align-self: center; width: min(64vw, 220px); height: min(64vw, 220px); }
-    .billing-qr-upload { grid-template-columns: 1fr 1fr; }
-    .billing-qr-upload > div { grid-column: 1 / -1; }
+    .admin-billing-total { grid-template-columns: minmax(0, 1fr); }
     .admin-billing-item { grid-template-columns: minmax(0, 1fr) auto; }
-    .admin-billing-controls { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-    .admin-billing-actions { grid-column: 1 / -1; }
-    .admin-billing-actions .btn { flex: 1; }
+    .admin-billing-controls { grid-column: 1 / -1; }
     .billing-card-header { flex-wrap: wrap; }
+    /* iPhoneは16px未満の入力欄を選ぶと画面を拡大してしまう。このファイルは style.css より後に読み込まれ、上の14pxが勝ってしまうので、ここで16pxに戻す。 */
+    .admin-billing-field .form-input { font-size: 16px; }
 }

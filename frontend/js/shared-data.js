@@ -77,7 +77,7 @@
         }
         if (response.status === 401 || response.status === 403) {
             const payload = await response.clone().json().catch(() => ({}));
-            window.KakeiboAuth?.handleUnauthorized?.(detailMessage(payload.detail, 'このGoogleアカウントでは利用できません。'));
+            window.KakeiboAuth?.handleUnauthorized?.(detailMessage(payload.detail, 'このGoogleアカウントでは利用できません。'), response.status);
         }
         return response;
     }

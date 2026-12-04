@@ -25,11 +25,27 @@ class Settings(BaseSettings):
     RECEIPT_IMAGE_MAX_BYTES: int = 1500000
     RECEIPT_IMAGE_MAX_DIMENSION: int = 1800
     RECEIPT_IMAGE_JPEG_QUALITY: int = 82
+
+    # ===== 費用の天井（人数が増えても、1つの家計簿・1人が生む費用に上限をつける） =====
+    # 1つの家計簿が1か月にAIで読み取れる写真の枚数。0にするとこの仕組み自体を止める。
+    # 家計簿ごとに変えたいときは、Firestoreの households/{ID} に monthly_image_limit を入れる（0でその家計簿だけ無制限）。
+    MONTHLY_ANALYSIS_IMAGE_LIMIT: int = 300
+    # AIの返答の長さの上限（0で指定しない）。異常に長い返答で費用が跳ね上がるのを防ぐ。
+    AI_MAX_OUTPUT_TOKENS: int = 8000
+    # 読み取りリクエスト全体の大きさの上限。これを超える送信は、中身を読み込む前に断る。
+    ANALYZE_MAX_REQUEST_BYTES: int = 33554432
+    # 同じ人が「全件の読み込み」をやり直せる回数（WINDOW秒の間にCOUNT回まで。0で制限しない）。
+    FULL_SYNC_LIMIT_COUNT: int = 30
+    FULL_SYNC_LIMIT_WINDOW_SECONDS: int = 600
+    # 同じ人が「品名の一括変更」「カテゴリの付け替え」を行える回数（どちらも全件を読み、該当分を書き換える重い処理。
+    # WINDOW秒の間にCOUNT回まで。0で制限しない）。
+    BULK_EDIT_LIMIT_COUNT: int = 20
+    BULK_EDIT_LIMIT_WINDOW_SECONDS: int = 600
+    # ===== 利用量の記録と、費用の目安 =====
+    # 家計簿ごとの利用量を記録し、公開単価から費用の目安を出す（運営者が費用を見張るため。利用料の請求はしない）。
+    # 設定名の BILLING_ は以前の名残で、互換のためそのままにしている。
     BILLING_ENABLED: bool = False
-    BILLING_MARKUP_PERCENT: int = 100
     BILLING_USD_JPY_RATE: float = 150.0
-    BILLING_DEFAULT_MONTHLY_LIMIT_JPY: int = 1000
-    BILLING_ANALYSIS_RESERVE_JPY: int = 10
     BILLING_CLOUD_RUN_VCPU: float = 1.0
     BILLING_CLOUD_RUN_MEMORY_GIB: float = 0.5
     BILLING_CLOUD_RUN_CPU_USD_PER_SECOND: float = 0.000024
@@ -42,7 +58,6 @@ class Settings(BaseSettings):
     BILLING_GCS_CLASS_A_USD_PER_1000: float = 0.005
     BILLING_GCS_CLASS_B_USD_PER_1000: float = 0.0004
     BILLING_GCS_EGRESS_USD_PER_GIB: float = 0.12
-    BILLING_PAYPAY_RECIPIENT: str = "家計簿管理者"
     
     class Config:
         env_file = str(Path(__file__).resolve().parents[1] / ".env")

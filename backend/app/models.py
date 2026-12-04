@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
 
 
 
@@ -20,20 +20,14 @@ class HouseholdInviteCreate(BaseModel):
         return normalized
 
 
-class HouseholdBillingAdminUpdate(BaseModel):
-    usage_limit_jpy: Optional[int] = Field(default=None, ge=0, le=1_000_000)
-    outstanding_balance_jpy: Optional[int] = Field(default=None, ge=0, le=1_000_000)
-    monthly_limit_jpy: Optional[int] = Field(default=None, ge=0, le=1_000_000)
-    note: str = Field(default="", max_length=200)
+class HouseholdImageLimitAdminUpdate(BaseModel):
+    """管理者による、家計簿ごとの「1か月にAIで読み取れる枚数」の変更。
 
-    @model_validator(mode="after")
-    def require_update(self) -> "HouseholdBillingAdminUpdate":
-        if self.usage_limit_jpy is None and self.monthly_limit_jpy is not None:
-            self.usage_limit_jpy = self.monthly_limit_jpy
-        if self.usage_limit_jpy is None and self.outstanding_balance_jpy is None:
-            raise ValueError("利用上限または未精算残高を指定してください。")
-        self.note = self.note.strip()
-        return self
+    monthly_image_limit は必ず送る。整数ならその枚数にし、null なら家計簿ごとの設定を消して全体の設定に戻す。
+    項目そのものがない依頼は受け付けない（別の用途の依頼を「全体の設定に戻す」と取り違えないため）。
+    """
+
+    monthly_image_limit: Optional[StrictInt] = Field(..., ge=1, le=100_000)
 
 
 class ReceiptItemWrite(BaseModel):

@@ -10,14 +10,26 @@
     python tools/preview_server.py frontend 5600 --auth     # ログイン画面の表示確認
     python tools/preview_server.py frontend 5600 --slow     # 通信が遅いときの読み込み表示
     python tools/preview_server.py frontend 5600 --partial  # 複数枚の読み取りで2枚目だけ失敗
+    python tools/preview_server.py frontend 5600 --quota-low  # 今月のAI読み取りが残りわずかのときの表示
+    python tools/preview_server.py frontend 5600 --support  # 設定画面の「このアプリを応援する」の表示
+
+本番と同じく「前回から変わった分だけ」を返す同期に対応しています（--legacy のときは旧サーバーと同じく毎回全件）。
+同期のたびに、全件か差分か・何件返したかを標準エラーへ表示します。
+
+ログインした人だけに出る内容は、このサーバーでは確認できません（ログインしていない扱いになるため）。
+設定画面の「利用状況」、管理者向けの「利用申請とアカウント管理」「全家計簿の利用状況と読み取り上限」は表示されず、
+「家計簿とメンバー」は「メンバー情報を読み込み中...」のままです。--quota-low で見られるのは、
+読み取り後の残り枚数のお知らせと、上限を超えたときの案内だけです。
+これらの画面は、実際のAPIにログインした状態で確認してください。
 """
 import json
 import random
 import re
+import socket
 import sys
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -30,6 +42,9 @@ EMPTY = "--empty" in FLAGS
 SLOW = "--slow" in FLAGS
 PARTIAL = "--partial" in FLAGS
 MULTI = "--multi" in FLAGS
+# 1か月にAIで読み取れる枚数（本番の初期値と同じ300枚）。--quota-low では、残りわずかの状態から始める。
+QUOTA_LIMIT = 300
+QUOTA_USED = 293 if "--quota-low" in FLAGS else 12
 
 random.seed(11)
 TODAY = date.today()
@@ -59,7 +74,7 @@ def make_receipts():
     for offset in range(days + 1):
         d = start + timedelta(days=offset)
         progress = offset / max(1, days)
-        for _ in range(random.choice([0, 1, 1, 1, 2])):
+        for n in range(random.choice([0, 1, 1, 1, 2])):
             store = random.choice(list(STORES))
             pool = STORES[store]
             picks = random.sample(pool, k=min(len(pool), random.randint(1, 5)))
@@ -72,7 +87,8 @@ def make_receipts():
                 "id": uuid.uuid4().hex[:12], "store": store, "date": iso(d, random.randint(9, 21), random.randint(0, 59)),
                 "total": sum(i["line_total"] for i in items), "confidence": round(random.uniform(0.82, 0.99), 2),
                 "status": "review" if random.random() < 0.06 else "validated", "items": items, "entry_type": "receipt",
-                "image_storage": {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/{offset}.jpg"},
+                # 本番と同じく、写真1枚ごとに別の保存名にする（同じ名前だと、画面では1枚の写真として扱われる）。
+                "image_storage": {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/{offset}-{n}.jpg"},
             })
         if random.random() < 0.18:
             name, cat, amount, memo = random.choice(MANUAL)
@@ -95,6 +111,45 @@ def make_receipts():
 
 
 RECEIPTS = make_receipts()
+
+# ===== 変わった分だけの同期（本番の shared_storage.py と同じ考え方） =====
+SYNC_SAFETY_MARGIN = timedelta(minutes=5)
+SYNC_MAX_CURSOR_AGE = timedelta(days=365)
+CHANGED_AT = {}   # 記録ID -> 最後に変わった時刻
+DELETED_AT = {}   # 消した記録ID -> 消した時刻
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+# このサーバーを起動した時刻。記録は起動のたびに作り直すので、前回の起動中に渡した起点は使えない。
+STARTED_AT = now_utc()
+
+
+def touch(receipt_id):
+    CHANGED_AT[receipt_id] = now_utc()
+
+
+def new_sync_cursor():
+    return (now_utc() - SYNC_SAFETY_MARGIN).isoformat()
+
+
+def parse_sync_cursor(value):
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    now = now_utc()
+    if parsed > now or now - parsed > SYNC_MAX_CURSOR_AGE:
+        return None
+    # 前回の起動中に渡した起点なら、全件を返す（そのまま使うと、ブラウザーに前回の記録が残ったままになる）。
+    if parsed < STARTED_AT - SYNC_SAFETY_MARGIN:
+        return None
+    return parsed
+
 SETTINGS = None if EMPTY else {
     "categories": [
         {"name": "食費", "color": "c1", "budget": 45000}, {"name": "日用品", "color": "c2", "budget": 8000},
@@ -156,7 +211,10 @@ class Handler(SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/js/config.js":
             client_id = "000000000000-mock.apps.googleusercontent.com" if "--auth" in FLAGS else ""
-            body = ('window.KAKEIBO_API_BASE_URL = window.location.origin;\nwindow.KAKEIBO_GOOGLE_CLIENT_ID = "%s";\n' % client_id).encode()
+            # 応援ページのアドレスは、確認用の見本（実在の支払いページではない）。
+            support_url = "https://example.com/support" if "--support" in FLAGS else ""
+            body = ('window.KAKEIBO_API_BASE_URL = window.location.origin;\nwindow.KAKEIBO_GOOGLE_CLIENT_ID = "%s";\n'
+                    'window.KAKEIBO_SUPPORT_URL = "%s";\n' % (client_id, support_url)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
             self.send_header("Content-Length", str(len(body)))
@@ -166,7 +224,20 @@ class Handler(SimpleHTTPRequestHandler):
         if SLOW and path in ("/api/receipts", "/api/household/settings"):
             time.sleep(2.5)
         if path == "/api/receipts":
-            return self._json(200, {"success": True, "receipts": sorted(RECEIPTS, key=lambda r: r["date"], reverse=True)})
+            ordered = sorted(RECEIPTS, key=lambda r: r["date"], reverse=True)
+            if LEGACY:
+                return self._json(200, {"success": True, "receipts": ordered})
+            cursor = new_sync_cursor()
+            since = parse_sync_cursor(self.headers.get("X-Sync-Since"))
+            if since is None:
+                sys.stderr.write(f"sync: full, {len(ordered)} receipts\n")
+                return self._json(200, {"success": True, "mode": "full", "receipts": ordered, "count": len(ordered),
+                                        "cursor": cursor, "household_id": "preview-home"})
+            changed = [r for r in ordered if r["id"] in CHANGED_AT and CHANGED_AT[r["id"]] > since]
+            deleted = [rid for rid, at in DELETED_AT.items() if at > since]
+            sys.stderr.write(f"sync: delta, {len(changed)} changed, {len(deleted)} deleted\n")
+            return self._json(200, {"success": True, "mode": "delta", "receipts": changed, "deleted_ids": deleted,
+                                    "count": len(changed), "cursor": cursor, "household_id": "preview-home"})
         if path == "/api/household/settings":
             if LEGACY:
                 return self._json(404, {"detail": "Not Found"})
@@ -189,21 +260,32 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
-        global SETTINGS
+        global SETTINGS, QUOTA_USED
         path = self.path.split("?")[0]
         raw = self._body()
         if path == "/api/receipts/analyze":
             # 送られてきた画像の枚数と大きさを表示する（送信前の縮小が効いているかの確認用）
             count = max(1, raw.count(b'name="files"'))
             sys.stderr.write(f"analyze: {count} files, {len(raw):,} bytes\n")
+            # 本番と同じく、今月の枚数が足りなければ読み取らずに断る。
+            if QUOTA_USED + count > QUOTA_LIMIT:
+                remaining = max(0, QUOTA_LIMIT - QUOTA_USED)
+                detail = (
+                    f"今月のAI読み取りは残り{remaining}枚です（上限{QUOTA_LIMIT}枚）。枚数を減らしてもう一度お試しください。"
+                    if remaining else
+                    f"今月のAI読み取りは上限（{QUOTA_LIMIT}枚）に達しました。翌月1日から再び使えます。手入力での記録は引き続き使えます。"
+                )
+                return self._json(429, {"detail": detail})
             images = []
             for index in range(count):
                 if PARTIAL and index == 1:
                     images.append({"filename": f"r{index}.jpg", "receipts": [], "error": "AI解析サービスに接続できませんでした。"})
                     continue
+                # 本番と同じく、写真1枚ごとに別の保存名を付ける（読み取りのたびに同じ名前だと、別の写真が1枚にまとまってしまう）。
+                token = uuid.uuid4().hex[:12]
                 if MULTI and index == 0:
-                    base_img = {"provider": "gcs", "bucket": "mock", "object_name": "receipts/mock/multi-4.jpg",
-                                "sha256": "mockmulti00001", "size_bytes": 1000}
+                    base_img = {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/multi-{token}.jpg",
+                                "sha256": f"mock{token}", "size_bytes": 1000}
                     now_iso = datetime.now().replace(second=0, microsecond=0).isoformat()
                     samples = [
                         {"store": "マルエツ 1枚目", "date": now_iso, "total": 546, "confidence": 0.95,
@@ -228,14 +310,18 @@ class Handler(SimpleHTTPRequestHandler):
                                     {"name": "牛乳 1L", "price": 248, "quantity": 2, "category": "食費", "line_total": 496},
                                     {"name": "ティッシュ 5箱", "price": 418, "quantity": 1, "category": "日用品", "line_total": 418},
                                     {"name": "バナナ", "price": 86, "quantity": 1, "category": "食費", "line_total": 86}],
-                          "image_storage": {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/upload-{index}.jpg",
-                                            "sha256": f"mock{index:012d}", "size_bytes": 1000}}
+                          "image_storage": {"provider": "gcs", "bucket": "mock", "object_name": f"receipts/mock/upload-{token}.jpg",
+                                            "sha256": f"mock{token}", "size_bytes": 1000}}
                 images.append({"filename": f"r{index}.jpg", "receipts": [sample]})
             receipts = [receipt for image in images for receipt in image["receipts"]]
             if SLOW:
                 time.sleep(2)
+            # AIを使わずに終わった画像（接続できなかった分）は、今月の枚数に数えない（本番と同じ）。
+            QUOTA_USED += sum(1 for image in images if not image.get("error"))
             return self._json(200, {"success": True, "receipts": receipts, "images": images,
-                                    "failed_images": sum(1 for image in images if image.get("error"))})
+                                    "failed_images": sum(1 for image in images if image.get("error")),
+                                    "analysis_quota": {"limit": QUOTA_LIMIT, "used": QUOTA_USED,
+                                                       "remaining": max(0, QUOTA_LIMIT - QUOTA_USED)}})
         if path == "/api/receipts":
             data = json.loads(raw or b"{}")
             data["id"] = uuid.uuid4().hex[:12]
@@ -244,6 +330,7 @@ class Handler(SimpleHTTPRequestHandler):
                 for key in ("entry_type", "memo", "recurring_id"):
                     data.pop(key, None)
             RECEIPTS.append(data)
+            touch(data["id"])
             return self._json(201, {"success": True, "receipt": data})
         if path == "/api/household/categories/reassign":
             if LEGACY:
@@ -274,6 +361,8 @@ class Handler(SimpleHTTPRequestHandler):
                         it["category"] = dst
                         hit = True
                 affected += hit
+                if hit:
+                    touch(rec["id"])
             settings.pop("is_default", None)
             SETTINGS = settings
             return self._json(200, {"success": True, "settings": SETTINGS, "affected_receipts": affected})
@@ -298,6 +387,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not data.get("image_storage") and r.get("image_storage"):
                 data["image_storage"] = r["image_storage"]
             r.update(data)
+            touch(r["id"])
             return self._json(200, {"success": True, "receipt": r})
         return self._json(404, {"detail": "mock: not implemented"})
 
@@ -315,6 +405,8 @@ class Handler(SimpleHTTPRequestHandler):
                         it["category"] = body["category"]
                         hit = True
                 affected += hit
+                if hit:
+                    touch(rec["id"])
             return self._json(200, {"success": True, "affected_receipts": affected})
         return self._json(404, {"detail": "mock: not implemented"})
 
@@ -325,10 +417,29 @@ class Handler(SimpleHTTPRequestHandler):
             r = self._find(m.group(1))
             if r:
                 RECEIPTS.remove(r)
+                CHANGED_AT.pop(r["id"], None)
+                DELETED_AT[r["id"]] = now_utc()
             return self._json(200, {"success": True, "receipt": r, "image_deleted": False})
         return self._json(404, {"detail": "mock: not implemented"})
 
 
+class PreviewServer(ThreadingHTTPServer):
+    # Windowsでは、標準の設定（アドレスの再利用）のままだと、すでに使われているポートでも2つ目が起動できてしまい、
+    # ブラウザーが先に動いていた古いほうの確認用サーバーと話し続ける。Windowsのときだけ、このポートを独占して開く。
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 if __name__ == "__main__":
+    try:
+        server = PreviewServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        print(f"ポート {PORT} では起動できませんでした。すでに別の確認用サーバーが同じポートで動いている可能性があります。", file=sys.stderr)
+        print(f"先に動いているほうを止めるか、別のポート番号を指定してください（例: python tools/preview_server.py frontend {PORT + 1}）。", file=sys.stderr)
+        print(f"詳細: {e}", file=sys.stderr)
+        sys.exit(1)
     print(f"serving {FRONTEND} on http://localhost:{PORT} receipts={len(RECEIPTS)} legacy={LEGACY} slow={SLOW} partial={PARTIAL}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    server.serve_forever()

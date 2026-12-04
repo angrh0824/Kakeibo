@@ -1,20 +1,132 @@
+import asyncio
 import base64
 import json
 import httpx
 import logging
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 
 class ReceiptAnalysisError(RuntimeError):
-    """Raised when the configured vision model cannot analyze a receipt image."""
+    """Raised when the configured vision model cannot analyze a receipt image.
 
-    def __init__(self, message: str, usage: Dict[str, Any] | None = None):
+    ``usage`` は、AIが実際に動いたと分かっているときだけ入れる（費用がかかったので、読み取り枠は戻さない）。
+    ``ai_may_have_run`` は、依頼を送りきった後で返事を受け取れなかった・読めなかったときに True にする。
+    AI側では処理が進んで費用がかかっているおそれがあるので、このときも読み取り枠は戻さない。
+    """
+
+    def __init__(self, message: str, usage: Dict[str, Any] | None = None, ai_may_have_run: bool = False):
         super().__init__(message)
         self.usage = usage or {}
+        self.ai_may_have_run = bool(ai_may_have_run)
+
+
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+# 混雑や瞬断のような一時的な失敗。少し待って1回だけやり直す。
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+AI_RETRY_DELAY_SECONDS = 1.5
+AI_ATTEMPTS = 2
+# 依頼を送りきる前に起きる失敗（つながらない、送信の途中で切れた）。AIは動いていないので、費用はかかっていない。
+# これ以外の通信の失敗（返事待ちの時間切れなど）は、AI側で処理が進んでいるおそれがあるものとして扱う。
+_NOT_SENT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.WriteTimeout,
+    httpx.WriteError,
+    httpx.LocalProtocolError,
+    httpx.UnsupportedProtocol,
+)
+
+
+def _reply_body(response: Any) -> Any:
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+def _raw_usage(body: Any) -> Dict[str, Any]:
+    usage = body.get("usage") if isinstance(body, dict) else None
+    return usage if isinstance(usage, dict) else {}
+
+
+def _was_billed(raw_usage: Dict[str, Any]) -> bool:
+    """返事に、トークン数か費用が1つでも載っていれば「費用がかかった」とみなす。"""
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cost"):
+        try:
+            if float(raw_usage.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _body_error_code(body: Any) -> Optional[int]:
+    """中身がエラーだけの返事なら、そのエラー番号（分からなければ0）。ふつうの返事なら None。
+
+    OpenRouter は、依頼を受け付けた後の失敗（AIが返事を作る前後の失敗）を、HTTP 200 のまま
+    エラーだけを載せて返すことがある。HTTPの番号だけを見ていると、成功した返事と区別できない。
+    """
+    if not isinstance(body, dict) or not body.get("error") or body.get("choices"):
+        return None
+    error = body.get("error")
+    code = error.get("code") if isinstance(error, dict) else None
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _post_with_retry(client: Any, headers: Dict[str, str], payload: Dict[str, Any]) -> Any:
+    """AIへ送る。一時的な失敗なら、少し待って1回だけやり直す。
+
+    返事を待っている途中の時間切れはやり直さない（すでに処理が進んでいて、二重に費用がかかるおそれがあるため）。
+    """
+    for attempt in range(AI_ATTEMPTS):
+        last_attempt = attempt == AI_ATTEMPTS - 1
+        try:
+            response = await client.post(OPENROUTER_CHAT_URL, headers=headers, json=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if last_attempt:
+                raise
+            await asyncio.sleep(AI_RETRY_DELAY_SECONDS)
+            continue
+        if response.status_code in RETRYABLE_STATUS_CODES and not last_attempt:
+            logger.warning("OpenRouter returned HTTP %s; retrying once", response.status_code)
+            await asyncio.sleep(AI_RETRY_DELAY_SECONDS)
+            continue
+        if response.status_code == 200 and not last_attempt:
+            # HTTP 200 のまま中身がエラーだけ、という一時的な失敗も1回だけやり直す
+            # （費用がかかった形跡があるときは、二重の費用を避けるためやり直さない）。
+            body = _reply_body(response)
+            body_error = _body_error_code(body)
+            if body_error in RETRYABLE_STATUS_CODES and not _was_billed(_raw_usage(body)):
+                logger.warning("OpenRouter returned error %s inside an HTTP 200 reply; retrying once", body_error)
+                await asyncio.sleep(AI_RETRY_DELAY_SECONDS)
+                continue
+        return response
+    raise RuntimeError("unreachable")
+
+
+# 運営側の対応が必要な状態。402は前払い残高の不足、403はキーや予算の上限到達（または利用の制限）、401はキーの無効。
+OPERATOR_ACTION_STATUS_CODES = frozenset({401, 402, 403})
+# 監視で拾うための目印（この文字列でログの通知を設定する）。
+AI_UNAVAILABLE_LOG_MARKER = "KAKEIBO_AI_UNAVAILABLE"
+
+
+def _status_error_message(status_code: int) -> str:
+    if not status_code:
+        return "AI解析サービスがエラーを返しました。時間をおいてもう一度お試しください。"
+    if status_code in OPERATOR_ACTION_STATUS_CODES:
+        # 利用者には原因を押しつけず、手入力へ案内する。
+        return "AI読み取りを一時的に利用できません。時間をおいてお試しいただくか、手入力で記録してください。"
+    if status_code == 429:
+        return "AI読み取りが混み合っています。少し待ってからもう一度お試しください。"
+    return f"AI解析サービスがエラーを返しました（HTTP {status_code}）。"
 
 
 # 日本のスーパー・コンビニレシート特有の記法に完全対応した超高精度プロンプト
@@ -130,7 +242,10 @@ async def analyze_receipt_image(
     レシート画像を Base64 に変換し、OpenRouter 上の高精度ビジョンAIに送信して構造化データを取得する関数
     """
     if not settings.OPENROUTER_API_KEY:
-        raise ReceiptAnalysisError("OPENROUTER_API_KEY is not configured")
+        # キーが設定されていない（デプロイで設定が外れたなど）。キーの無効（401）と同じく運営側の対応が必要なので、
+        # 利用者には手入力を案内し、監視で拾えるよう決まった目印を付けて記録する。
+        logger.error("%s OPENROUTER_API_KEY is not configured", AI_UNAVAILABLE_LOG_MARKER)
+        raise ReceiptAnalysisError(_status_error_message(401))
 
     base64_image = base64.b64encode(image_bytes).decode('utf-8')
     image_data_url = f"data:{content_type};base64,{base64_image}"
@@ -162,23 +277,27 @@ async def analyze_receipt_image(
     }
     if household_id:
         payload["user"] = household_id[:256]
+    # 返答の長さに上限をつける（異常に長い返答で1回の費用が跳ね上がるのを防ぐ）。
+    if int(settings.AI_MAX_OUTPUT_TOKENS) > 0:
+        payload["max_tokens"] = int(settings.AI_MAX_OUTPUT_TOKENS)
 
     # GPT-5.6系列ではプロバイダ既定の推論設定を使い、その他のモデルには低いtemperatureを指定する。
     if not target_model.startswith("openai/gpt-5.6"):
         payload["temperature"] = 0.1
 
     usage_details: Dict[str, Any] = {}
+    # AIが実際に動いた証拠があるか（返事の本体がある、またはトークン数・費用が載っている）。
+    ai_ran = False
+    # AIサービスから何らかの返事（HTTP 200）を受け取ったか。
+    reply_received = False
     started_at = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers=headers,
-                json=payload
-            )
+            response = await _post_with_retry(client, headers, payload)
             response.raise_for_status()
+            reply_received = True
             res_json = response.json()
-            raw_usage = res_json.get("usage") if isinstance(res_json.get("usage"), dict) else {}
+            raw_usage = _raw_usage(res_json)
             completion_details = raw_usage.get("completion_tokens_details")
             if not isinstance(completion_details, dict):
                 completion_details = {}
@@ -192,6 +311,19 @@ async def analyze_receipt_image(
                 "cost_usd": float(raw_usage.get("cost") or 0),
                 "duration_ms": max(0, int((time.perf_counter() - started_at) * 1000)),
             }
+            ai_ran = bool(res_json.get("choices")) or _was_billed(raw_usage)
+            error_code = _body_error_code(res_json)
+            if error_code is not None:
+                # HTTP 200 のまま、中身がエラーだけの返事。AIが動いた形跡がなければ、費用はかかっていないので
+                # 利用として数えない（読み取り枠は戻る）。
+                if error_code in OPERATOR_ACTION_STATUS_CODES:
+                    logger.error("%s OpenRouter returned error %s inside an HTTP 200 reply", AI_UNAVAILABLE_LOG_MARKER, error_code)
+                else:
+                    logger.error("OpenRouter returned error %s inside an HTTP 200 reply", error_code)
+                raise ReceiptAnalysisError(_status_error_message(error_code))
+            if res_json["choices"][0].get("finish_reason") == "length":
+                # 返答が上限の長さで打ち切られた（品目が非常に多い、または複数のレシートが写っている）。
+                raise ReceiptAnalysisError("レシートの内容が長く、読み取りきれませんでした。レシートを分けて撮り直してください。")
             raw_content = res_json["choices"][0]["message"].get("content")
             if isinstance(raw_content, list):
                 raw_content = "\n".join(
@@ -226,21 +358,35 @@ async def analyze_receipt_image(
             return result
 
     except ReceiptAnalysisError as exc:
-        if not exc.usage and usage_details:
+        if not exc.usage and ai_ran:
             exc.usage = usage_details
         raise
     except httpx.HTTPStatusError as e:
-        logger.error("OpenRouter APIエラー: %s", e, exc_info=True)
-        raise ReceiptAnalysisError(
-            f"AI解析サービスがエラーを返しました（HTTP {e.response.status_code}）。"
-        ) from e
+        status_code = e.response.status_code
+        if status_code in OPERATOR_ACTION_STATUS_CODES:
+            # 監視で拾えるよう、決まった目印を付けて記録する（残高の補充や、キー・上限の見直しが必要）。
+            logger.error("%s OpenRouter returned HTTP %s", AI_UNAVAILABLE_LOG_MARKER, status_code)
+        else:
+            logger.error("OpenRouter APIエラー: %s", e, exc_info=True)
+        raise ReceiptAnalysisError(_status_error_message(status_code)) from e
     except httpx.HTTPError as e:
         logger.error("OpenRouter APIへの接続に失敗しました: %s", e, exc_info=True)
-        raise ReceiptAnalysisError("AI解析サービスに接続できませんでした。") from e
+        if isinstance(e, _NOT_SENT_ERRORS):
+            # 依頼を送りきる前の失敗。AIは動いていないので、読み取り枠は戻してよい。
+            raise ReceiptAnalysisError("AI解析サービスに接続できませんでした。") from e
+        # 依頼を送った後で返事を受け取れなかった（返事待ちの時間切れなど）。途中で取り消せないので、
+        # AI側では処理が進み、費用がかかっているおそれがある。費用の上限を守るため、読み取り枠は戻さない。
+        raise ReceiptAnalysisError(
+            "AIからの返事を受け取れませんでした。時間をおいてもう一度お試しください。",
+            ai_may_have_run=True,
+        ) from e
     except Exception as e:
         logger.error("AI画像解析に失敗しました: %s", e, exc_info=True)
+        # 返事は届いたのに中身を読めなかった。AIが動いたかどうか分からないときも、読み取り枠は戻さない。
         raise ReceiptAnalysisError(
-            "AIから返った解析結果を読み取れませんでした。", usage=usage_details
+            "AIから返った解析結果を読み取れませんでした。",
+            usage=usage_details if ai_ran else None,
+            ai_may_have_run=reply_received,
         ) from e
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -358,6 +504,10 @@ def normalize_receipt_batch(result: Any) -> Dict[str, List[Dict[str, Any]]]:
     elif isinstance(result, dict):
         # Support the previous single-receipt response format.
         candidates = [result]
+    elif isinstance(result, list):
+        # 「receipts」で包まずに、レシートの配列だけを返すAIもある。そのままレシートの一覧として扱う
+        # （これを受け付けないと、読み取り枠を使ったのに「レシートを検出できませんでした」になる）。
+        candidates = result
     else:
         candidates = []
 

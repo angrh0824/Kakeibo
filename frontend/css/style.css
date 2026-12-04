@@ -789,7 +789,6 @@ fieldset.field > legend { margin-bottom: 6px; }
 .record-option-copy { display: grid; gap: 1px; }
 .record-option-copy strong { font-size: 15px; }
 .record-option-copy span { color: var(--ink-2); font-size: 12px; }
-.sheet-note { margin-bottom: 12px; padding: 10px 12px; border-radius: var(--radius-md); background: var(--warning-soft); color: var(--warning-ink); font-size: 13px; }
 
 /* ===== Toast ===== */
 .toast-container {
