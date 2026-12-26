@@ -4,7 +4,7 @@ AIレシート解析と家族共有クラウドデータに対応した家計簿
 
 ## 実行形態
 
-フロントエンドは静的HTMLとしてCloudflare（Workersの静的ファイル配信）から配信します（旧アドレスのGitHub Pagesも並行稼働）。許可されたGoogleアカウントだけがCloud Run APIを利用でき、レシート・商品情報はFirestore、圧縮済みレシート画像は非公開Cloud Storageへ保存されます。ブラウザ`localStorage`は正本として使用しません。
+フロントエンドは静的HTMLとしてCloudflare（Workersの静的ファイル配信）から配信します（旧アドレスのGitHub Pagesは`github-pages-redirect/`を配信し、Cloudflareへ自動転送します）。許可されたGoogleアカウントだけがCloud Run APIを利用でき、レシート・商品情報はFirestore、圧縮済みレシート画像は非公開Cloud Storageへ保存されます。ブラウザ`localStorage`は正本として使用しません。
 
 表示を速くして通信を減らすため、記録・設定・レシート写真の写しを端末のブラウザー内（IndexedDBとCache Storage、`js/local-store.js`）にも置きます。開いたときはまず写しで表示し、サーバーからは「前回から変わった分」だけを受け取ります。写しはログアウト・利用停止・家計簿から外れたときに消します。
 
@@ -68,7 +68,7 @@ python tools/preview_server.py
 
 ## デプロイ
 
-Cloudflareへは、リポジトリのルートで`wrangler deploy`を実行して配信します（設定は`wrangler.jsonc`、応答ヘッダーは`frontend/_headers`）。旧アドレス向けには`.github/workflows/pages.yml`が`frontend`をGitHub Pagesへ配信します。FastAPIはCloud Runで稼働します。サーバーと画面の両方を更新するときは、サーバーを先に更新します。GitHub Pagesは`main`へpushしただけで自動的に公開されるので、pushの前に、リポジトリのルートでCloud Runを更新してください（`gcloud run deploy kakeibo-api --source backend --region asia-northeast1 --project kakeibo-app-0824`。`--project`を省くとgcloudの既定のプロジェクトへ公開され、本番のサーバーが古いまま残ることがあります）。順番は「Cloud Run → push（GitHub Pages）→ `wrangler deploy`（Cloudflare）」です。
+Cloudflareへは、`main`へのpush時に`.github/workflows/cloudflare.yml`が自動配信します（GitHubリポジトリに`CLOUDFLARE_API_TOKEN`を設定している場合。未設定時や手動実行時はリポジトリのルートで`npx wrangler deploy`を実行します。設定は`wrangler.jsonc`、応答ヘッダーは`frontend/_headers`）。旧アドレスのGitHub Pagesには`.github/workflows/pages.yml`が`github-pages-redirect/`（自動転送ページ）を配信します。FastAPIはCloud Runで稼働します。サーバーと画面の両方を更新するときは、サーバーを先に更新します。pushの前に、リポジトリのルートでCloud Runを更新してください（`gcloud run deploy kakeibo-api --source backend --region asia-northeast1 --project kakeibo-app-0824`。`--project`を省くとgcloudの既定のプロジェクトへ公開され、本番のサーバーが古いまま残ることがあります）。順番は「Cloud Run → push（`.github/workflows/cloudflare.yml`、未設定時は`npx wrangler deploy`）」です。
 
 ```javascript
 window.KAKEIBO_API_BASE_URL = "https://<cloud-run-service>.run.app";

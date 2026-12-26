@@ -1,0 +1,95 @@
+:root {
+    --bg: #f4f4f1;
+    --surface: #ffffff;
+    --ink: #161615;
+    --ink-2: #575652;
+    --line: rgba(22, 22, 21, 0.1);
+    --primary: #2a78d6;
+    --primary-hover: #2166ba;
+    --on-primary: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #0d0d0d;
+        --surface: #171716;
+        --ink: #f3f3f0;
+        --ink-2: #a8a7a1;
+        --line: rgba(243, 243, 240, 0.14);
+        --primary: #3f8ce8;
+        --primary-hover: #539bf0;
+        --on-primary: #ffffff;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+    padding: max(24px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+    background: var(--bg);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    line-height: 1.65;
+}
+
+.card {
+    width: min(440px, 100%);
+    padding: 32px 24px 28px;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: var(--surface);
+    text-align: center;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.06);
+}
+
+.mark {
+    display: inline-grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    margin-bottom: 16px;
+    border-radius: 14px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-size: 24px;
+    font-weight: 700;
+}
+
+h1 {
+    margin: 0 0 12px;
+    font-size: 20px;
+    line-height: 1.4;
+}
+
+p {
+    margin: 0 0 24px;
+    color: var(--ink-2);
+    font-size: 14px;
+}
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 46px;
+    padding: 0 18px;
+    border-radius: 12px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-size: 15px;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background 150ms ease;
+}
+
+.btn:hover,
+.btn:focus-visible {
+    background: var(--primary-hover);
+}

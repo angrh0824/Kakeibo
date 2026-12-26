@@ -1,8 +1,11 @@
-name: Deploy frontend to GitHub Pages
+name: Deploy redirect to GitHub Pages
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'github-pages-redirect/**'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,10 +30,10 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Upload frontend artifact
+      - name: Upload redirect artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: frontend
+          path: github-pages-redirect
 
       - name: Deploy to GitHub Pages
         id: deployment

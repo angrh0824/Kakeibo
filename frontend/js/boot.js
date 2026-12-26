@@ -3,6 +3,11 @@
 (() => {
     'use strict';
 
+    if (window.location.hostname === 'angrh0824.github.io') {
+        window.location.replace('https://kakeibo.er2-0.workers.dev/' + window.location.search + window.location.hash);
+        return;
+    }
+
     // テーマは端末ごとの表示設定。描画前に反映してちらつきを防ぐ。
     try {
         const theme = localStorage.getItem('kakeibo.theme.v1');
