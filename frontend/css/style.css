@@ -674,19 +674,34 @@ fieldset.field > legend { margin-bottom: 6px; }
 #settings-display .segmented-item { flex: 1 1 auto; }
 
 .household-switcher-wrap { margin-bottom: 16px; }
+.incoming-invitations {
+    margin-bottom: 16px; padding: 12px 14px;
+    border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--line));
+    border-radius: var(--radius-md); background: var(--accent-soft);
+}
+.incoming-invitations-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.incoming-invitations-header .access-section-title { margin: 0; color: var(--accent-ink); }
+.incoming-invite-badge { background: var(--primary); color: var(--on-primary); }
+.access-item-incoming { background: var(--surface); }
+.household-leave-section {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px;
+    margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line);
+}
+.household-leave-section .settings-help { flex: 1 1 220px; min-width: 0; }
 .household-invite-form { display: grid; gap: 6px; margin-bottom: 16px; padding: 14px; border-radius: var(--radius-md); background: var(--surface-2); }
 .inline-form-row { display: flex; gap: 8px; }
 .inline-form-row .form-input { flex: 1; min-width: 0; }
 .settings-help { color: var(--ink-3); font-size: 12px; line-height: 1.6; }
 .access-section-title { margin: 16px 0 8px; font-size: 13px; color: var(--ink-2); }
-.access-list { display: grid; gap: 8px; }
+.access-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 .access-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; max-width: 100%;
     padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-md);
 }
-.access-item-main { min-width: 0; }
+.access-item-main { flex: 1 1 auto; min-width: 0; max-width: 100%; }
 .access-item-name { overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .access-item-meta { overflow: hidden; margin-top: 2px; color: var(--ink-3); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.access-item-incoming .access-item-meta { white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
 .access-item-actions { display: flex; flex: 0 0 auto; gap: 6px; }
 .access-item-actions .btn { min-height: 36px; padding: 0 12px; font-size: 13px; }
 .access-role {
@@ -1111,6 +1126,7 @@ body.authenticated .auth-gate { display: none; }
     .field-row { grid-template-columns: minmax(0, 1fr); }
     .inline-form-row { flex-direction: column; }
     .access-item { align-items: flex-start; flex-direction: column; }
+    .access-item-main { width: 100%; }
     .access-item-actions { width: 100%; }
     .access-item-actions .btn { flex: 1; }
 

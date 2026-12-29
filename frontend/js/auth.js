@@ -21,6 +21,7 @@
     let refreshTimer = 0;
     let autoSignInTimer = 0;
     let autoSignInActive = false;
+    let revokedRecoveryPromise = null;
 
     // ===== 端末への保存（使えない環境でも動作は続ける） =====
     function read(key) {
@@ -418,6 +419,42 @@
         return user;
     }
 
+    // 選んでいた家計簿から外された（409 household_access_revoked）とき、その家計簿の端末キャッシュを消し、
+    // 利用できる別の家計簿へ安全に切り替える（失敗した書き込みが別家計簿へ入らないようにする）。
+    async function recoverRevokedHousehold(revokedId = '') {
+        if (revokedRecoveryPromise) return revokedRecoveryPromise;
+        revokedRecoveryPromise = (async () => {
+            const targetId = String(revokedId || getHouseholdId() || '').trim();
+            if (typeof window.discardPendingDeviceSave === 'function') window.discardPendingDeviceSave();
+            if (targetId) {
+                window.KakeiboLocalStore?.remove?.(targetId);
+                try {
+                    if (localStorage.getItem(HOUSEHOLD_KEY) === targetId) localStorage.removeItem(HOUSEHOLD_KEY);
+                } catch (_) { /* noop */ }
+            }
+            shownHouseholdId = '';
+            const token = getToken();
+            if (!token) {
+                window.KakeiboAuth?.handleUnauthorized?.();
+                return;
+            }
+            try {
+                const user = await validateToken(token, '');
+                rememberHousehold(user);
+                hideGate(user);
+                window.dispatchEvent(new CustomEvent('kakeibo:household-changed', { detail: user }));
+                window.showToast?.(`選んでいた家計簿を利用できなくなったため、「${user.household?.name || '別の家計簿'}」に切り替えました`, 'alert');
+            } catch (error) {
+                if (error?.status === 403) notifyAccessLost();
+                clearSession();
+                showGate(error instanceof Error ? error.message : 'このGoogleアカウントでは利用できません。');
+            }
+        })().finally(() => {
+            revokedRecoveryPromise = null;
+        });
+        return revokedRecoveryPromise;
+    }
+
     // アプリに戻ってきたとき、期限が近ければ先に更新しておく。
     function refreshIfNeeded() {
         if (!enabled || document.hidden || !currentUser) return;
@@ -515,6 +552,9 @@
         });
         document.addEventListener('visibilitychange', refreshIfNeeded);
         window.addEventListener('focus', refreshIfNeeded);
+        window.addEventListener('kakeibo:household-revoked', event => {
+            recoverRevokedHousehold(event?.detail?.householdId || '');
+        });
         if (!enabled) {
             clearPending();
             document.body.classList.remove('auth-required');

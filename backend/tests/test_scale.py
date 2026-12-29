@@ -75,6 +75,20 @@ class FakeSnapshot:
         return dict(self._data) if self._data is not None else None
 
 
+def _deep_merge_set(existing, resolved):
+    merged = dict(existing)
+    for key, value in resolved.items():
+        if value is firestore.DELETE_FIELD:
+            merged.pop(key, None)
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_set(merged[key], value)
+        elif isinstance(value, dict):
+            merged[key] = _deep_merge_set({}, value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class FakeDocument:
     def __init__(self, store, path):
         self._store = store
@@ -91,13 +105,9 @@ class FakeDocument:
     def _apply_set(self, data, merge=False):
         resolved = self._store.resolve(data)
         if merge and self.path in self._store.documents:
-            merged = dict(self._store.documents[self.path])
-            merged.update(resolved)
-            resolved = merged
-        # 本物と同じく、DELETE_FIELD を入れた項目は消える。
-        self._store.documents[self.path] = {
-            key: value for key, value in resolved.items() if value is not firestore.DELETE_FIELD
-        }
+            self._store.documents[self.path] = _deep_merge_set(self._store.documents[self.path], resolved)
+        else:
+            self._store.documents[self.path] = _deep_merge_set({}, resolved)
 
     def _apply_delete(self):
         self._store.documents.pop(self.path, None)
@@ -200,6 +210,48 @@ class FakeBatch:
         self._operations = []
 
 
+class FakeTransaction:
+    def __init__(self, store):
+        self._store = store
+        self._operations = []
+        self._id = None
+        self._max_attempts = 1
+        self._read_only = False
+
+    def _begin(self, retry_id=None):
+        self._id = b"fake-tx"
+        self._operations = []
+
+    def _rollback(self):
+        self._id = None
+        self._operations = []
+
+    def _commit(self):
+        self._store.commits += 1
+        for kind, reference, data, merge in self._operations:
+            if kind == "set":
+                reference._apply_set(data, merge)
+            elif kind == "update":
+                reference._apply_update(data)
+            else:
+                reference._apply_delete()
+        self._id = None
+        self._operations = []
+
+    def _clean_up(self):
+        self._id = None
+        self._operations = []
+
+    def set(self, reference, data, merge=False):
+        self._operations.append(("set", reference, data, merge))
+
+    def update(self, reference, data):
+        self._operations.append(("update", reference, data, True))
+
+    def delete(self, reference):
+        self._operations.append(("delete", reference, None, False))
+
+
 class FakeClient:
     def __init__(self, store=None):
         self.store = store or FakeStore()
@@ -209,6 +261,9 @@ class FakeClient:
 
     def batch(self):
         return FakeBatch(self.store)
+
+    def transaction(self):
+        return FakeTransaction(self.store)
 
 
 def _receipt_path(receipt_id, household="home-test"):
@@ -798,16 +853,15 @@ class InvitationTests(unittest.TestCase):
         self.assertEqual([item["email"] for item in listed["invitations"]], ["friend@example.com"])
 
     @patch("app.api.endpoints._record_activity_safely", new_callable=AsyncMock)
-    def test_inviting_someone_who_already_uses_the_app_answers_too(self, record):
+    def test_inviting_someone_who_already_uses_the_app_waits_for_consent(self, record):
         self.store.documents[("platform_users", "user-2")] = {
             "email": "friend@example.com", "status": "active", "memberships": {"home-b": "owner"},
         }
         response = self.api.post("/api/household/invitations", json={"email": "friend@example.com"})
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json()["invitation"]["status"], "accepted")
-        self.assertIsInstance(response.json()["invitation"]["accepted_at"], str)
-        self.assertEqual(self.store.documents[("platform_users", "user-2")]["memberships"]["home-a"], "member")
+        self.assertEqual(response.json()["invitation"]["status"], "pending")
+        self.assertNotIn("home-a", self.store.documents[("platform_users", "user-2")]["memberships"])
 
     def test_member_list_reads_only_invitations_still_waiting(self):
         for index in range(300):
@@ -852,11 +906,13 @@ class InvitationTests(unittest.TestCase):
         # 同じ宛先への招待のやり直しは、新しい招待として数えない。
         again = tenant_service.invite_household_member("guest3@example.com", self.owner)
         self.assertEqual(again["status"], "pending")
-        # すでに利用中の人は、その場でメンバーになる（返事待ちにならないので、上限にかからない）。
+        # すでに利用中の人でも承認制なので返事待ち扱いになり、上限に達しているときは追加できない。
         self.store.documents[("platform_users", "user-9")] = {
-            "email": "active@example.com", "status": "active", "memberships": {},
+            "email": "active@example.com", "status": "active", "memberships": {"home-9": "owner"},
         }
-        self.assertEqual(tenant_service.invite_household_member("active@example.com", self.owner)["status"], "accepted")
+        with self.assertRaises(HTTPException) as still_full:
+            tenant_service.invite_household_member("active@example.com", self.owner)
+        self.assertEqual(still_full.exception.status_code, 400)
         # 取り消せば、また招待できる。
         first = next(path[1] for path, data in self.store.documents.items()
                      if path[0] == "household_invitations" and data.get("email") == "guest0@example.com")

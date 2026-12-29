@@ -42,9 +42,46 @@ EMPTY = "--empty" in FLAGS
 SLOW = "--slow" in FLAGS
 PARTIAL = "--partial" in FLAGS
 MULTI = "--multi" in FLAGS
+MEMBER_DEMO = "--member" in FLAGS
 # 1か月にAIで読み取れる枚数（本番の初期値と同じ300枚）。--quota-low では、残りわずかの状態から始める。
 QUOTA_LIMIT = 300
 QUOTA_USED = 293 if "--quota-low" in FLAGS else 12
+
+DEMO_HOUSEHOLDS = [
+    {"id": "personal-demo", "name": "自分の家計簿", "role": "owner", "owner_subject": "demo-user"},
+    {"id": "family-shared", "name": "家族の共有家計簿", "role": "member", "owner_subject": "family-owner"},
+]
+DEMO_INCOMING = [
+    {
+        "id": "inv-friend-1",
+        "household_id": "friend-trip",
+        "household_name": "旅行の割り勘家計簿",
+        "role": "member",
+        "status": "pending",
+        "invited_by": {"name": "田中 太郎", "email": "taro@example.com"},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    },
+    {
+        "id": "inv-friend-2",
+        "household_id": "club-shared",
+        "household_name": "サークル会計（辞退テスト）",
+        "role": "member",
+        "status": "pending",
+        "invited_by": {"name": "佐藤 花子", "email": "hanako@example.com"},
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    },
+]
+DEMO_MEMBERS = {
+    "personal-demo": [{"subject": "demo-user", "email": "demo@example.com", "name": "デモユーザー", "role": "owner", "status": "active"}],
+    "family-shared": [
+        {"subject": "family-owner", "email": "owner@example.com", "name": "家族オーナー", "role": "owner", "status": "active"},
+        {"subject": "demo-user", "email": "demo@example.com", "name": "デモユーザー", "role": "member", "status": "active"},
+    ],
+    "friend-trip": [
+        {"subject": "taro-1", "email": "taro@example.com", "name": "田中 太郎", "role": "owner", "status": "active"},
+        {"subject": "demo-user", "email": "demo@example.com", "name": "デモユーザー", "role": "member", "status": "active"},
+    ],
+}
 
 random.seed(11)
 TODAY = date.today()
@@ -214,20 +251,54 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/js/config.js":
-            client_id = "000000000000-mock.apps.googleusercontent.com" if "--auth" in FLAGS else ""
+            client_id = "000000000000-mock.apps.googleusercontent.com" if ("--auth" in FLAGS or MEMBER_DEMO) else ""
             # 応援ページのアドレスは、確認用の見本（実在の支払いページではない）。
             support_url = "https://example.com/support" if "--support" in FLAGS else ""
+            extra = ""
+            if MEMBER_DEMO:
+                import base64
+                exp = int(time.time()) + 3600 * 6
+                header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
+                payload = base64.urlsafe_b64encode(json.dumps({"sub": "demo-user", "email": "demo@example.com", "exp": exp}).encode()).decode().rstrip("=")
+                fake_jwt = f"{header}.{payload}.sig"
+                extra = (
+                    f'try {{ localStorage.setItem("kakeibo.googleIdToken.v1", "{fake_jwt}"); '
+                    f'if (!localStorage.getItem("kakeibo.activeHousehold.v1")) localStorage.setItem("kakeibo.activeHousehold.v1", "family-shared"); }} catch (_) {{}}\n'
+                )
             body = ('window.KAKEIBO_API_BASE_URL = window.location.origin;\nwindow.KAKEIBO_GOOGLE_CLIENT_ID = "%s";\n'
-                    'window.KAKEIBO_SUPPORT_URL = "%s";\n' % (client_id, support_url)).encode()
+                    'window.KAKEIBO_SUPPORT_URL = "%s";\n%s' % (client_id, support_url, extra)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
+        if MEMBER_DEMO and path == "/api/auth/me":
+            req_id = (self.headers.get("X-Household-ID") or "").strip()
+            selected = next((h for h in DEMO_HOUSEHOLDS if h["id"] == req_id), DEMO_HOUSEHOLDS[0])
+            return self._json(200, {
+                "authenticated": True,
+                "user": {"subject": "demo-user", "email": "demo@example.com", "name": "デモユーザー", "picture": "", "status": "active", "is_admin": False},
+                "household": {"id": selected["id"], "name": selected["name"], "role": selected["role"]},
+                "households": DEMO_HOUSEHOLDS,
+            })
+        if MEMBER_DEMO and path == "/api/household/invitations/incoming":
+            return self._json(200, {"success": True, "invitations": DEMO_INCOMING, "count": len(DEMO_INCOMING)})
+        if MEMBER_DEMO and path == "/api/household/members":
+            req_id = (self.headers.get("X-Household-ID") or "").strip()
+            selected = next((h for h in DEMO_HOUSEHOLDS if h["id"] == req_id), None)
+            if not selected:
+                return self._json(409, {"detail": {"code": "household_access_revoked", "message": "選択中の家計簿は現在利用できません。"}})
+            return self._json(200, {"success": True, "household": selected, "members": DEMO_MEMBERS.get(selected["id"], []), "invitations": []})
+        if MEMBER_DEMO and path == "/api/billing/summary":
+            return self._json(200, {"success": True, "period": datetime.now().strftime("%Y-%m"), "household": DEMO_HOUSEHOLDS[0], "usage": {}, "costs": {"components_jpy": {}, "estimated_cost_jpy": 0}, "analysis_quota": {"limit": 300, "used": 12, "remaining": 288}, "image_limit": {"default": 300, "household": None}})
         if SLOW and path in ("/api/receipts", "/api/household/settings"):
             time.sleep(2.5)
         if path == "/api/receipts":
+            served_hh = (self.headers.get("X-Household-ID") or "").strip() if MEMBER_DEMO else "preview-home"
+            if MEMBER_DEMO and served_hh and not any(h["id"] == served_hh for h in DEMO_HOUSEHOLDS):
+                return self._json(409, {"detail": {"code": "household_access_revoked", "message": "選択中の家計簿は現在利用できません。"}})
+            served_hh = served_hh or (DEMO_HOUSEHOLDS[0]["id"] if MEMBER_DEMO else "preview-home")
             ordered = sorted(RECEIPTS, key=lambda r: r["date"], reverse=True)
             if LEGACY:
                 return self._json(200, {"success": True, "receipts": ordered})
@@ -236,12 +307,12 @@ class Handler(SimpleHTTPRequestHandler):
             if since is None:
                 sys.stderr.write(f"sync: full, {len(ordered)} receipts\n")
                 return self._json(200, {"success": True, "mode": "full", "receipts": ordered, "count": len(ordered),
-                                        "cursor": cursor, "household_id": "preview-home"})
+                                        "cursor": cursor, "household_id": served_hh})
             changed = [r for r in ordered if r["id"] in CHANGED_AT and CHANGED_AT[r["id"]] > since]
             deleted = [rid for rid, at in DELETED_AT.items() if at > since]
             sys.stderr.write(f"sync: delta, {len(changed)} changed, {len(deleted)} deleted\n")
             return self._json(200, {"success": True, "mode": "delta", "receipts": changed, "deleted_ids": deleted,
-                                    "count": len(changed), "cursor": cursor, "household_id": "preview-home"})
+                                    "count": len(changed), "cursor": cursor, "household_id": served_hh})
         if path == "/api/household/settings":
             if LEGACY:
                 return self._json(404, {"detail": "Not Found"})
@@ -267,6 +338,32 @@ class Handler(SimpleHTTPRequestHandler):
         global SETTINGS, QUOTA_USED
         path = self.path.split("?")[0]
         raw = self._body()
+        if MEMBER_DEMO:
+            m_acc = re.match(r"^/api/household/invitations/([^/]+)/accept$", path)
+            if m_acc:
+                inv = next((i for i in DEMO_INCOMING if i["id"] == m_acc.group(1)), None)
+                if not inv:
+                    return self._json(404, {"detail": "有効な招待が見つかりません。"})
+                DEMO_INCOMING.remove(inv)
+                new_hh = {"id": inv["household_id"], "name": inv["household_name"], "role": "member", "owner_subject": "taro-1"}
+                if not any(h["id"] == new_hh["id"] for h in DEMO_HOUSEHOLDS):
+                    DEMO_HOUSEHOLDS.append(new_hh)
+                return self._json(200, {"success": True, "household": new_hh})
+            m_dec = re.match(r"^/api/household/invitations/([^/]+)/decline$", path)
+            if m_dec:
+                inv = next((i for i in DEMO_INCOMING if i["id"] == m_dec.group(1)), None)
+                if not inv:
+                    return self._json(404, {"detail": "有効な招待が見つかりません。"})
+                DEMO_INCOMING.remove(inv)
+                return self._json(200, {"success": True})
+            if path == "/api/household/leave":
+                req_id = (self.headers.get("X-Household-ID") or "").strip()
+                target = next((h for h in DEMO_HOUSEHOLDS if h["id"] == req_id), None)
+                if not target or target["role"] == "owner" or len(DEMO_HOUSEHOLDS) <= 1:
+                    return self._json(400, {"detail": "脱退できません。"})
+                DEMO_HOUSEHOLDS.remove(target)
+                fallback = next((h["id"] for h in DEMO_HOUSEHOLDS if h["role"] == "owner"), DEMO_HOUSEHOLDS[0]["id"])
+                return self._json(200, {"success": True, "left_household_id": req_id, "fallback_household_id": fallback})
         if path == "/api/receipts/analyze":
             # 送られてきた画像の枚数と大きさを表示する（送信前の縮小が効いているかの確認用）
             count = max(1, raw.count(b'name="files"'))

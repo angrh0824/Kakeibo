@@ -160,16 +160,22 @@ def _verify_google_id_token(token: str) -> dict:
         raise
 
 
-async def require_authorized_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-    x_household_id: str = Header(default="", alias="X-Household-ID"),
+async def _authenticate_request(
+    credentials: Optional[HTTPAuthorizationCredentials],
+    x_household_id: str,
+    *,
+    allow_household_fallback: bool,
 ) -> AuthenticatedUser:
     """Google IDトークン、利用状態、選択中の家計簿メンバー権限を検証します。"""
     from app.services.tenant_service import TenantStorageError, authorize_identity
 
     if not settings.AUTH_REQUIRED:
         identity = AuthenticatedUser(subject="local-dev", email="local-dev@localhost", name="Local user")
-        return authorize_identity(identity, x_household_id)
+        return authorize_identity(
+            identity,
+            x_household_id,
+            allow_household_fallback=allow_household_fallback,
+        )
 
     if not settings.GOOGLE_OAUTH_CLIENT_ID:
         logger.error("AUTH_REQUIRED is enabled but GOOGLE_OAUTH_CLIENT_ID is empty")
@@ -212,8 +218,29 @@ async def require_authorized_user(
         picture=str(token_info.get("picture") or ""),
     )
     try:
-        return await asyncio.to_thread(authorize_identity, identity, x_household_id)
+        return await asyncio.to_thread(
+            authorize_identity,
+            identity,
+            x_household_id,
+            allow_household_fallback=allow_household_fallback,
+        )
     except HTTPException:
         raise
     except TenantStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+async def require_authorized_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_household_id: str = Header(default="", alias="X-Household-ID"),
+) -> AuthenticatedUser:
+    """指定された家計簿の権限を厳密に検証します（権限外の家計簿へは409で拒否し、別家計簿へ黙って切り替えない）。"""
+    return await _authenticate_request(credentials, x_household_id, allow_household_fallback=False)
+
+
+async def require_session_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+    x_household_id: str = Header(default="", alias="X-Household-ID"),
+) -> AuthenticatedUser:
+    """セッション確認・招待受取用。端末に古い家計簿IDが残っていても利用できる家計簿へフォールバックします。"""
+    return await _authenticate_request(credentials, x_household_id, allow_household_fallback=True)

@@ -34,6 +34,8 @@ HOUSEHOLD_CACHE_MAX_ITEMS = 5000
 # 1つの家計簿で、返事待ちのまま置いておける招待の数。メンバー一覧を開くたびに返事待ちの招待を読むので、
 # 際限なく増やせないようにする。
 MAX_PENDING_INVITATIONS = 20
+# 1人の利用者に届いている未処理の招待を読み込む上限。
+MAX_INCOMING_INVITATIONS = 50
 _client: Optional[firestore.Client] = None
 _client_lock = threading.Lock()
 _household_cache: Dict[str, Tuple[float, Dict[str, str]]] = {}
@@ -42,6 +44,23 @@ _household_cache_lock = threading.Lock()
 
 class TenantStorageError(RuntimeError):
     """Raised when account or household metadata cannot be accessed."""
+
+
+def _run_in_transaction(client: firestore.Client, work: Any) -> Any:
+    @firestore.transactional
+    def apply(transaction: Any) -> Any:
+        return work(transaction)
+
+    return apply(client.transaction())
+
+
+def _preferred_household_id(memberships: Dict[str, str], exclude: str = "") -> str:
+    """メンバー解除・脱退後の切り替え先。オーナーの家計簿があれば優先する。"""
+    candidates = [(hid, role) for hid, role in memberships.items() if hid != exclude]
+    for hid, role in candidates:
+        if role == "owner":
+            return hid
+    return candidates[0][0] if candidates else ""
 
 
 def _firestore_client() -> firestore.Client:
@@ -226,7 +245,12 @@ def _load_households(memberships: Dict[str, str]) -> List[Dict[str, Any]]:
     return sorted(households, key=lambda item: (item["role"] != "owner", item["name"]))
 
 
-def authorize_identity(identity: "AuthenticatedUser", requested_household_id: str = "") -> "AuthenticatedUser":
+def authorize_identity(
+    identity: "AuthenticatedUser",
+    requested_household_id: str = "",
+    *,
+    allow_household_fallback: bool = True,
+) -> "AuthenticatedUser":
     """Resolve a verified Google identity into an active household context."""
     from app.auth import AuthenticatedUser
 
@@ -280,16 +304,33 @@ def authorize_identity(identity: "AuthenticatedUser", requested_household_id: st
 
         memberships = dict(data.get("memberships") or {})
         if not memberships:
-            raise HTTPException(status_code=403, detail="利用できる家計簿がありません。")
-        selected_id = requested_household_id.strip()
+            raise HTTPException(status_code=403, detail={
+                "code": "no_household",
+                "message": "利用できる家計簿がありません。",
+            })
+        requested_id = requested_household_id.strip()
+        if requested_id and requested_id not in memberships:
+            if not allow_household_fallback:
+                raise HTTPException(status_code=409, detail={
+                    "code": "household_access_revoked",
+                    "message": "選択中の家計簿は現在利用できません。家計簿を切り替えてからもう一度お試しください。",
+                })
+        selected_id = requested_id if requested_id in memberships else str(data.get("default_household_id") or "")
         if selected_id not in memberships:
-            selected_id = str(data.get("default_household_id") or "")
-        if selected_id not in memberships:
-            selected_id = next(iter(memberships))
+            selected_id = _preferred_household_id(memberships)
         households = _load_households(memberships)
         selected = next((item for item in households if item["id"] == selected_id), None)
         if selected is None:
-            raise HTTPException(status_code=403, detail="選択した家計簿を利用できません。")
+            if requested_id and not allow_household_fallback:
+                raise HTTPException(status_code=409, detail={
+                    "code": "household_access_revoked",
+                    "message": "選択中の家計簿は現在利用できません。家計簿を切り替えてからもう一度お試しください。",
+                })
+            if allow_household_fallback and households:
+                selected = households[0]
+                selected_id = selected["id"]
+            else:
+                raise HTTPException(status_code=403, detail="選択した家計簿を利用できません。")
 
         profile = {
             "email": identity.email,
@@ -337,12 +378,18 @@ def _needs_login_record(stored: Dict[str, Any], profile: Dict[str, Any]) -> bool
 
 def require_household_owner(user: "AuthenticatedUser") -> None:
     if user.household_role != "owner":
-        raise HTTPException(status_code=403, detail="家計簿オーナーだけが操作できます。")
+        raise HTTPException(status_code=403, detail={
+            "code": "owner_required",
+            "message": "家計簿オーナーだけが操作できます。",
+        })
 
 
 def require_platform_admin(user: "AuthenticatedUser") -> None:
     if not user.is_admin:
-        raise HTTPException(status_code=403, detail="管理者だけが操作できます。")
+        raise HTTPException(status_code=403, detail={
+            "code": "admin_required",
+            "message": "管理者だけが操作できます。",
+        })
 
 
 def _household_member_snapshots(client: firestore.Client, household_id: str) -> List[Any]:
@@ -396,12 +443,33 @@ def _pending_invitation_snapshots(client: firestore.Client, household_id: str, l
 
 
 def invite_household_member(email: str, user: "AuthenticatedUser") -> Dict[str, Any]:
+    """家計簿への招待を作成する。相手が「参加する」を承認するまでメンバーには追加しない。
+
+    外部アカウントの登録有無や利用停止状態はここで照会しない（メールアドレスからのアカウント推測や
+    プロフィール情報の意図しない露出を防ぐため）。
+    """
     require_household_owner(user)
     normalized = email.strip().lower()
     if normalized == user.email:
         raise HTTPException(status_code=400, detail="自分自身はすでにこの家計簿のメンバーです。")
     client = _firestore_client()
+    for snapshot in _household_member_snapshots(client, user.household_id):
+        member_data = snapshot.to_dict() or {}
+        memberships = dict(member_data.get("memberships") or {})
+        if user.household_id not in memberships:
+            continue
+        if str(member_data.get("email") or "").strip().lower() == normalized:
+            raise HTTPException(status_code=400, detail="このメールアドレスはすでにこの家計簿のメンバーです。")
+
     invitation_id = hashlib.sha256(f"{user.household_id}:{normalized}".encode("utf-8")).hexdigest()[:32]
+    # 返事待ちの招待の数に上限をつける（同じ宛先への招待のやり直しは、新しい招待として数えない）。
+    pending = _pending_invitation_snapshots(client, user.household_id, MAX_PENDING_INVITATIONS + 1)
+    if len([snapshot for snapshot in pending if snapshot.id != invitation_id]) >= MAX_PENDING_INVITATIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"返事待ちの招待は{MAX_PENDING_INVITATIONS}件までです。使わない招待を取り消してから、もう一度お試しください。",
+        )
+
     invitation: Dict[str, Any] = {
         "household_id": user.household_id,
         "household_name": user.household_name,
@@ -412,72 +480,204 @@ def invite_household_member(email: str, user: "AuthenticatedUser") -> Dict[str, 
         "created_at": firestore.SERVER_TIMESTAMP,
         "updated_at": firestore.SERVER_TIMESTAMP,
     }
-
-    matching_users = list(client.collection(USERS).where("email", "==", normalized).limit(1).stream())
-    if matching_users:
-        target = matching_users[0]
-        target_data = target.to_dict() or {}
-        if target_data.get("status") == "banned":
-            raise HTTPException(status_code=400, detail="利用停止中のアカウントは招待できません。")
-        if target_data.get("status") == "active":
-            # 追加する家計簿の項目だけを書く（読み取った一覧を丸ごと書き戻すと、
-            # 同時に行われたメンバー解除を取り消してしまうおそれがある）。
-            target.reference.set({
-                "memberships": {user.household_id: "member"},
-                "updated_at": firestore.SERVER_TIMESTAMP,
-            }, merge=True)
-            invitation["status"] = "accepted"
-            invitation["accepted_at"] = firestore.SERVER_TIMESTAMP
-
-    if invitation["status"] == "pending":
-        # 返事待ちの招待の数に上限をつける（同じ宛先への招待のやり直しは、新しい招待として数えない）。
-        pending = _pending_invitation_snapshots(client, user.household_id, MAX_PENDING_INVITATIONS + 1)
-        if len([snapshot for snapshot in pending if snapshot.id != invitation_id]) >= MAX_PENDING_INVITATIONS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"返事待ちの招待は{MAX_PENDING_INVITATIONS}件までです。使わない招待を取り消してから、もう一度お試しください。",
-            )
-
-    client.collection(INVITATIONS).document(invitation_id).set(invitation, merge=True)
+    # 再招待時に過去の accepted_at / declined_at / cancelled_at を残さないよう上書きで保存する。
+    client.collection(INVITATIONS).document(invitation_id).set(invitation)
     # 保存する時刻はサーバーが入れる。返事には、いまの時刻を入れる（保存用の印は、そのままでは画面へ送れない）。
     now = datetime.now(timezone.utc)
     answer = {key: (now if value is firestore.SERVER_TIMESTAMP else value) for key, value in invitation.items()}
     return {"id": invitation_id, **_json_value(answer)}
 
 
+def list_incoming_invitations(user: "AuthenticatedUser") -> List[Dict[str, Any]]:
+    """ログイン中の利用者宛てに届いている未処理（承認待ち）の招待一覧。"""
+    if not settings.AUTH_REQUIRED:
+        return []
+    client = _firestore_client()
+    member_household_ids = {str(item.get("id") or "") for item in user.households}
+    if user.household_id:
+        member_household_ids.add(user.household_id)
+    query = (
+        client.collection(INVITATIONS)
+        .where("email", "==", user.email)
+        .where("status", "==", "pending")
+        .limit(MAX_INCOMING_INVITATIONS)
+    )
+    invitations: List[Dict[str, Any]] = []
+    for snapshot in query.stream():
+        data = snapshot.to_dict() or {}
+        household_id = str(data.get("household_id") or "").strip()
+        if not household_id or household_id in member_household_ids:
+            continue
+        meta = _household_meta(client, household_id)
+        if meta is None:
+            continue
+        invited_by = data.get("invited_by") or {}
+        invitations.append({
+            "id": snapshot.id,
+            "household_id": household_id,
+            "household_name": meta["name"],
+            "role": "member",
+            "status": "pending",
+            "invited_by": {
+                "name": str(invited_by.get("name") or invited_by.get("email") or ""),
+                "email": str(invited_by.get("email") or ""),
+            },
+            "created_at": _json_value(data.get("created_at")),
+        })
+    return sorted(invitations, key=lambda item: str(item.get("created_at") or ""), reverse=True)
+
+
+def accept_invitation(invitation_id: str, user: "AuthenticatedUser") -> Dict[str, Any]:
+    """自分宛ての招待を承認し、その家計簿のメンバーとして参加する。"""
+    client = _firestore_client()
+    invitation_ref = client.collection(INVITATIONS).document(invitation_id)
+    user_ref = client.collection(USERS).document(user.subject)
+
+    def work(transaction: Any) -> Dict[str, Any]:
+        inv_snap = invitation_ref.get(transaction=transaction)
+        if not inv_snap.exists:
+            raise HTTPException(status_code=404, detail="招待が見つかりません。")
+        inv = inv_snap.to_dict() or {}
+        if inv.get("status") != "pending" or str(inv.get("email") or "").strip().lower() != user.email:
+            raise HTTPException(status_code=404, detail="有効な招待が見つかりません。")
+        target_household_id = str(inv.get("household_id") or "").strip()
+        if not target_household_id:
+            raise HTTPException(status_code=404, detail="招待元の家計簿が見つかりません。")
+
+        household_ref = client.collection(HOUSEHOLDS).document(target_household_id)
+        household_snap = household_ref.get(transaction=transaction)
+        user_snap = user_ref.get(transaction=transaction)
+        if not household_snap.exists:
+            raise HTTPException(status_code=404, detail="招待元の家計簿が見つかりません。")
+        if not user_snap.exists:
+            raise HTTPException(status_code=403, detail="このアカウントでは参加できません。")
+        user_data = user_snap.to_dict() or {}
+        if user_data.get("status") != "active":
+            raise HTTPException(status_code=403, detail="このアカウントでは参加できません。")
+
+        memberships = dict(user_data.get("memberships") or {})
+        existing_role = str(memberships.get(target_household_id) or "")
+        next_role = existing_role if existing_role == "owner" else "member"
+        if existing_role != "owner":
+            transaction.set(user_ref, {
+                "memberships": {target_household_id: "member"},
+                "updated_at": firestore.SERVER_TIMESTAMP,
+            }, merge=True)
+        transaction.set(invitation_ref, {
+            "status": "accepted",
+            "accepted_at": firestore.SERVER_TIMESTAMP,
+            "accepted_by": _audit_identity(user),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+        household_name = str((household_snap.to_dict() or {}).get("name") or inv.get("household_name") or "家計簿")
+        return {"id": target_household_id, "name": household_name, "role": next_role}
+
+    return _run_in_transaction(client, work)
+
+
+def decline_invitation(invitation_id: str, user: "AuthenticatedUser") -> None:
+    """自分宛ての招待を辞退する。"""
+    client = _firestore_client()
+    invitation_ref = client.collection(INVITATIONS).document(invitation_id)
+
+    def work(transaction: Any) -> None:
+        inv_snap = invitation_ref.get(transaction=transaction)
+        if not inv_snap.exists:
+            raise HTTPException(status_code=404, detail="招待が見つかりません。")
+        inv = inv_snap.to_dict() or {}
+        if inv.get("status") != "pending" or str(inv.get("email") or "").strip().lower() != user.email:
+            raise HTTPException(status_code=404, detail="有効な招待が見つかりません。")
+        transaction.set(invitation_ref, {
+            "status": "declined",
+            "declined_at": firestore.SERVER_TIMESTAMP,
+            "declined_by": _audit_identity(user),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+
+    _run_in_transaction(client, work)
+
+
+def leave_household(user: "AuthenticatedUser") -> Dict[str, str]:
+    """選択中の家計簿から自分自身で脱退する（オーナーや最後の1家計簿からは脱退不可）。"""
+    client = _firestore_client()
+    user_ref = client.collection(USERS).document(user.subject)
+    household_id = user.household_id
+
+    def work(transaction: Any) -> Dict[str, str]:
+        snapshot = user_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            raise HTTPException(status_code=404, detail="利用者情報が見つかりません。")
+        data = snapshot.to_dict() or {}
+        if data.get("status") != "active":
+            raise HTTPException(status_code=403, detail="このアカウントでは操作できません。")
+        memberships = dict(data.get("memberships") or {})
+        if household_id not in memberships:
+            raise HTTPException(status_code=404, detail="この家計簿のメンバーではありません。")
+        if memberships.get(household_id) == "owner":
+            raise HTTPException(status_code=400, detail="家計簿オーナーはこの家計簿から脱退できません。")
+        fallback_id = _preferred_household_id(memberships, exclude=household_id)
+        if not fallback_id:
+            raise HTTPException(status_code=400, detail="ほかに利用できる家計簿がないため脱退できません。")
+
+        update: Dict[str, Any] = {
+            "memberships": {household_id: firestore.DELETE_FIELD},
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }
+        if data.get("default_household_id") == household_id:
+            update["default_household_id"] = fallback_id
+        transaction.set(user_ref, update, merge=True)
+        return {"left_household_id": household_id, "fallback_household_id": fallback_id}
+
+    return _run_in_transaction(client, work)
+
+
 def remove_household_member(subject: str, user: "AuthenticatedUser") -> None:
     require_household_owner(user)
     client = _firestore_client()
     ref = client.collection(USERS).document(subject)
-    snapshot = ref.get()
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail="メンバーが見つかりません。")
-    data = snapshot.to_dict() or {}
-    memberships = dict(data.get("memberships") or {})
-    if memberships.get(user.household_id) == "owner":
-        raise HTTPException(status_code=400, detail="家計簿オーナーは削除できません。")
-    if user.household_id not in memberships:
-        raise HTTPException(status_code=404, detail="メンバーが見つかりません。")
-    # merge=True の書き込みは「渡した項目だけ」を更新する。メンバー一覧から消した結果の一覧を
-    # 書き込んでも、消したい家計簿の項目はFirestoreに残ってしまう（アクセス権が消えない）。
-    # 消す項目を DELETE_FIELD で明示して、その家計簿の権限だけを確実に削除する。
-    remaining = [household_id for household_id in memberships if household_id != user.household_id]
-    update: Dict[str, Any] = {
-        "memberships": {user.household_id: firestore.DELETE_FIELD},
-        "updated_at": firestore.SERVER_TIMESTAMP,
-    }
-    if data.get("default_household_id") == user.household_id:
-        update["default_household_id"] = remaining[0] if remaining else ""
-    ref.set(update, merge=True)
+
+    def work(transaction: Any) -> None:
+        snapshot = ref.get(transaction=transaction)
+        if not snapshot.exists:
+            raise HTTPException(status_code=404, detail="メンバーが見つかりません。")
+        data = snapshot.to_dict() or {}
+        memberships = dict(data.get("memberships") or {})
+        if memberships.get(user.household_id) == "owner":
+            raise HTTPException(status_code=400, detail="家計簿オーナーは削除できません。")
+        if user.household_id not in memberships:
+            raise HTTPException(status_code=404, detail="メンバーが見つかりません。")
+        # merge=True の書き込みは「渡した項目だけ」を更新する。メンバー一覧から消した結果の一覧を
+        # 書き込んでも、消したい家計簿の項目はFirestoreに残ってしまう（アクセス権が消えない）。
+        # 消す項目を DELETE_FIELD で明示して、その家計簿の権限だけを確実に削除する。
+        next_default = _preferred_household_id(memberships, exclude=user.household_id)
+        update: Dict[str, Any] = {
+            "memberships": {user.household_id: firestore.DELETE_FIELD},
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }
+        if data.get("default_household_id") == user.household_id:
+            update["default_household_id"] = next_default
+        transaction.set(ref, update, merge=True)
+
+    _run_in_transaction(client, work)
 
 
 def cancel_invitation(invitation_id: str, user: "AuthenticatedUser") -> None:
     require_household_owner(user)
-    ref = _firestore_client().collection(INVITATIONS).document(invitation_id)
-    snapshot = ref.get()
-    if not snapshot.exists or (snapshot.to_dict() or {}).get("household_id") != user.household_id:
-        raise HTTPException(status_code=404, detail="招待が見つかりません。")
-    ref.set({"status": "cancelled", "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
+    client = _firestore_client()
+    ref = client.collection(INVITATIONS).document(invitation_id)
+
+    def work(transaction: Any) -> None:
+        snapshot = ref.get(transaction=transaction)
+        data = snapshot.to_dict() or {}
+        if not snapshot.exists or data.get("household_id") != user.household_id or data.get("status") != "pending":
+            raise HTTPException(status_code=404, detail="取り消せる招待が見つかりません。")
+        transaction.set(ref, {
+            "status": "cancelled",
+            "cancelled_at": firestore.SERVER_TIMESTAMP,
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+
+    _run_in_transaction(client, work)
 
 
 def list_signup_requests(user: "AuthenticatedUser") -> List[Dict[str, Any]]:
@@ -509,56 +709,54 @@ def approve_signup(subject: str, admin: "AuthenticatedUser") -> Dict[str, Any]:
     require_platform_admin(admin)
     client = _firestore_client()
     user_ref = client.collection(USERS).document(subject)
-    snapshot = user_ref.get()
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail="利用申請が見つかりません。")
-    data = snapshot.to_dict() or {}
-    if data.get("status") == "active":
-        return {"subject": subject, "email": str(data.get("email") or ""), "status": "active"}
-    if data.get("status") == "banned":
-        raise HTTPException(status_code=400, detail="BAN中の利用者は先にBAN解除してください。")
-    identity_email = str(data.get("email") or "")
-    from app.auth import AuthenticatedUser
-    identity = AuthenticatedUser(
-        subject=subject,
-        email=identity_email,
-        name=str(data.get("name") or identity_email),
-        picture=str(data.get("picture") or ""),
-    )
-    memberships = dict(data.get("memberships") or {})
-    household_id = _new_household_id("personal")
-    _create_household(client, household_id, f"{identity.name}の家計簿", identity)
-    memberships[household_id] = "owner"
+    signup_ref = client.collection(SIGNUP_REQUESTS).document(subject)
+    created_household_id = ""
 
-    invitation_query = client.collection(INVITATIONS).where("email", "==", identity_email)
-    for invitation_snapshot in invitation_query.stream():
-        invitation = invitation_snapshot.to_dict() or {}
-        if invitation.get("status") != "pending":
-            continue
-        invited_household = str(invitation.get("household_id") or "")
-        if invited_household:
-            memberships[invited_household] = str(invitation.get("role") or "member")
-            invitation_snapshot.reference.set({
-                "status": "accepted",
-                "accepted_at": firestore.SERVER_TIMESTAMP,
-                "updated_at": firestore.SERVER_TIMESTAMP,
-            }, merge=True)
+    def work(transaction: Any) -> Dict[str, Any]:
+        nonlocal created_household_id
+        snapshot = user_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            raise HTTPException(status_code=404, detail="利用申請が見つかりません。")
+        data = snapshot.to_dict() or {}
+        if data.get("status") == "active":
+            return {"subject": subject, "email": str(data.get("email") or ""), "status": "active"}
+        if data.get("status") == "banned":
+            raise HTTPException(status_code=400, detail="BAN中の利用者は先にBAN解除してください。")
+        identity_email = str(data.get("email") or "")
+        identity_name = str(data.get("name") or identity_email)
+        household_id = _new_household_id("personal")
+        household_ref = client.collection(HOUSEHOLDS).document(household_id)
+        memberships = dict(data.get("memberships") or {})
+        memberships[household_id] = "owner"
+        # 招待は「本人の参加承認制」のため、ここでは自動追加せず pending のまま残す。
+        transaction.set(household_ref, {
+            "name": f"{identity_name}の家計簿",
+            "owner_subject": subject,
+            "owner_email": identity_email,
+            "created_at": firestore.SERVER_TIMESTAMP,
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        })
+        transaction.set(user_ref, {
+            "status": "active",
+            "memberships": memberships,
+            "default_household_id": household_id,
+            "approved_at": firestore.SERVER_TIMESTAMP,
+            "approved_by": _audit_identity(admin),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+        transaction.set(signup_ref, {
+            "status": "approved",
+            "approved_at": firestore.SERVER_TIMESTAMP,
+            "approved_by": _audit_identity(admin),
+            "updated_at": firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+        created_household_id = household_id
+        return {"subject": subject, "email": identity_email, "status": "active"}
 
-    user_ref.set({
-        "status": "active",
-        "memberships": memberships,
-        "default_household_id": household_id,
-        "approved_at": firestore.SERVER_TIMESTAMP,
-        "approved_by": _audit_identity(admin),
-        "updated_at": firestore.SERVER_TIMESTAMP,
-    }, merge=True)
-    client.collection(SIGNUP_REQUESTS).document(subject).set({
-        "status": "approved",
-        "approved_at": firestore.SERVER_TIMESTAMP,
-        "approved_by": _audit_identity(admin),
-        "updated_at": firestore.SERVER_TIMESTAMP,
-    }, merge=True)
-    return {"subject": subject, "email": identity_email, "status": "active"}
+    result = _run_in_transaction(client, work)
+    if created_household_id:
+        clear_household_cache(created_household_id)
+    return result
 
 
 def ban_user(subject: str, admin: "AuthenticatedUser") -> None:

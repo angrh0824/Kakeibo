@@ -11,7 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from starlette.requests import ClientDisconnect
 
-from app.auth import AuthenticatedUser, require_authorized_user
+from app.auth import AuthenticatedUser, require_authorized_user, require_session_user
 from app.config import settings
 from app.models import (
     CategoryReassign,
@@ -69,11 +69,15 @@ from app.services.shared_storage import (
 )
 from app.services.tenant_service import (
     TenantStorageError,
+    accept_invitation,
     approve_signup,
     ban_user,
     cancel_invitation,
+    decline_invitation,
     invite_household_member,
+    leave_household,
     list_household_members,
+    list_incoming_invitations,
     list_platform_users,
     list_signup_requests,
     remove_household_member,
@@ -684,7 +688,7 @@ async def post_category_reassign(payload: CategoryReassign, user: AuthenticatedU
 
 
 @router.get("/auth/me")
-async def auth_me(user: AuthenticatedUser = Depends(require_authorized_user)):
+async def auth_me(user: AuthenticatedUser = Depends(require_session_user)):
     return {
         "authenticated": True,
         "user": user.model_dump(exclude={"households"}),
@@ -710,14 +714,47 @@ async def get_household_members(user: AuthenticatedUser = Depends(require_author
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@router.get("/household/invitations/incoming")
+async def get_incoming_household_invitations(user: AuthenticatedUser = Depends(require_session_user)):
+    started_at = time.perf_counter()
+    try:
+        invitations = await asyncio.to_thread(list_incoming_invitations, user)
+        await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=max(1, len(invitations)))
+        return {"success": True, "invitations": invitations, "count": len(invitations)}
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.post("/household/invitations", status_code=201)
 async def create_household_invitation(payload: HouseholdInviteCreate, user: AuthenticatedUser = Depends(require_authorized_user)):
     started_at = time.perf_counter()
     try:
         invitation = await asyncio.to_thread(invite_household_member, payload.email, user)
-        # 宛先のアカウントを探す読み取りと、返事待ちの招待を数える読み取り。書き込みは招待（と、参加済みにする分）。
-        await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=2, firestore_writes=2)
+        # 現在のメンバー確認と返事待ちの招待の確認、および招待1件の書き込み。
+        await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=2, firestore_writes=1)
         return {"success": True, "invitation": invitation}
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/household/invitations/{invitation_id}/accept")
+async def accept_household_invitation(invitation_id: str, user: AuthenticatedUser = Depends(require_session_user)):
+    started_at = time.perf_counter()
+    try:
+        household = await asyncio.to_thread(accept_invitation, invitation_id, user)
+        await _record_activity_safely(household["id"], duration_ms=_elapsed_ms(started_at), firestore_reads=3, firestore_writes=2)
+        return {"success": True, "household": household}
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/household/invitations/{invitation_id}/decline")
+async def decline_household_invitation(invitation_id: str, user: AuthenticatedUser = Depends(require_session_user)):
+    started_at = time.perf_counter()
+    try:
+        await asyncio.to_thread(decline_invitation, invitation_id, user)
+        await _record_activity_safely(user.household_id, duration_ms=_elapsed_ms(started_at), firestore_reads=1, firestore_writes=1)
+        return {"success": True}
     except TenantStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -738,6 +775,17 @@ async def delete_household_member(subject: str, user: AuthenticatedUser = Depend
     except TenantStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"success": True}
+
+
+@router.post("/household/leave")
+async def post_leave_household(user: AuthenticatedUser = Depends(require_authorized_user)):
+    started_at = time.perf_counter()
+    try:
+        result = await asyncio.to_thread(leave_household, user)
+        await _record_activity_safely(result["fallback_household_id"], duration_ms=_elapsed_ms(started_at), firestore_reads=1, firestore_writes=1)
+        return {"success": True, **result}
+    except TenantStorageError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/admin/signup-requests")

@@ -77,7 +77,22 @@
         }
         if (response.status === 401 || response.status === 403) {
             const payload = await response.clone().json().catch(() => ({}));
-            window.KakeiboAuth?.handleUnauthorized?.(detailMessage(payload.detail, 'このGoogleアカウントでは利用できません。'), response.status);
+            const code = payload?.detail && typeof payload.detail === 'object' ? String(payload.detail.code || '') : '';
+            const roleOnlyError = response.status === 403 && (code === 'owner_required' || code === 'admin_required');
+            if (!roleOnlyError) {
+                window.KakeiboAuth?.handleUnauthorized?.(detailMessage(payload.detail, 'このGoogleアカウントでは利用できません。'), response.status);
+            }
+        } else if (response.status === 409) {
+            const payload = await response.clone().json().catch(() => ({}));
+            const code = payload?.detail && typeof payload.detail === 'object' ? String(payload.detail.code || '') : '';
+            if (code === 'household_access_revoked') {
+                window.dispatchEvent(new CustomEvent('kakeibo:household-revoked', {
+                    detail: {
+                        householdId: window.KakeiboAuth?.getHouseholdId?.() || '',
+                        message: detailMessage(payload.detail, '選択中の家計簿は現在利用できません。')
+                    }
+                }));
+            }
         }
         return response;
     }

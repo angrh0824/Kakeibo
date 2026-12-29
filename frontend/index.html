@@ -17,7 +17,7 @@
     <link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
     <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
     <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-    <link rel="stylesheet" href="css/style.css?v=20261226-2">
+    <link rel="stylesheet" href="css/style.css?v=20261230-1">
     <link rel="stylesheet" href="css/billing.css?v=20261204-2">
     <script src="js/config.js?v=20261204-2"></script>
     <script src="js/boot.js?v=20261226-1"></script>
@@ -369,6 +369,13 @@
                             </div>
                             <span class="badge" id="household-role-badge">MEMBER</span>
                         </header>
+                        <div class="incoming-invitations" id="incoming-invitations-section" hidden>
+                            <div class="incoming-invitations-header">
+                                <h3 class="access-section-title">届いている招待</h3>
+                                <span class="badge incoming-invite-badge" id="incoming-invite-count" hidden>0件</span>
+                            </div>
+                            <div class="access-list" id="incoming-invitations-list"></div>
+                        </div>
                         <div class="field household-switcher-wrap">
                             <label class="field-label" for="household-selector">表示する家計簿</label>
                             <select class="form-input select-input" id="household-selector"></select>
@@ -379,10 +386,14 @@
                                 <input class="form-input" id="household-invite-email" type="email" autocomplete="email" placeholder="family@example.com" required>
                                 <button class="btn btn-primary" type="submit">招待する</button>
                             </div>
-                            <p class="settings-help">招待した人は、管理者の承認後にこの家計簿を選べるようになります。</p>
+                            <p class="settings-help">招待した相手が「参加する」を押すと、この家計簿の記録を共有できます（未登録の方は管理者承認後に参加できます）。</p>
                         </form>
                         <div class="access-list" id="household-members-list">
                             <p class="settings-help">メンバー情報を読み込み中...</p>
+                        </div>
+                        <div class="household-leave-section" id="household-leave-section" hidden>
+                            <p class="settings-help">この家計簿の共有からいつでも抜けられます。抜けると、この家計簿の記録やレシート画像は見られなくなります。</p>
+                            <button class="btn btn-danger-outline" id="btn-leave-household" type="button">この家計簿から抜ける</button>
                         </div>
                     </article>
 
@@ -894,12 +905,12 @@
     <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
     <!-- 順番どおりに、ページを読み終えてから実行する（グラフ部品より後に動かすため defer をそろえる）。 -->
-    <script src="js/auth.js?v=20261204-2" defer></script>
-    <script src="js/shared-data.js?v=20261204-2" defer></script>
+    <script src="js/auth.js?v=20261230-1" defer></script>
+    <script src="js/shared-data.js?v=20261230-1" defer></script>
     <script src="js/household-settings.js?v=20261204-2" defer></script>
     <script src="js/local-store.js?v=20261204-2" defer></script>
     <script src="js/app.js?v=20261204-2" defer></script>
-    <script src="js/access-management.js?v=20261204-2" defer></script>
+    <script src="js/access-management.js?v=20261230-1" defer></script>
     <script src="js/billing.js?v=20261204-2" defer></script>
 </body>
 </html>

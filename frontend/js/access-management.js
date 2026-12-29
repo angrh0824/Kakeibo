@@ -5,6 +5,8 @@
     const ADMIN_USERS_FRESH_MS = 60000;
     let initialized = false;
     let adminUsersLoadedAt = 0;
+    let adminPendingCount = 0;
+    let incomingInviteCount = 0;
 
     function esc(value) {
         return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -25,14 +27,9 @@
         return `<p class="settings-help">${esc(message)}</p>`;
     }
 
-    function updateAdminBadge(count) {
-        const total = Math.max(0, Number(count) || 0);
-        const badge = document.getElementById('admin-request-count');
+    function syncSettingsNavBadges() {
+        const total = adminPendingCount + incomingInviteCount;
         const navBadge = document.getElementById('admin-nav-request-count');
-        if (badge) {
-            badge.textContent = `${total} PENDING`;
-            badge.classList.toggle('has-pending', total > 0);
-        }
         if (navBadge) {
             navBadge.textContent = String(total);
             navBadge.hidden = total === 0;
@@ -41,6 +38,69 @@
         if (tabBadge) {
             tabBadge.textContent = String(total);
             tabBadge.hidden = total === 0;
+        }
+    }
+
+    function updateAdminBadge(count) {
+        adminPendingCount = Math.max(0, Number(count) || 0);
+        const badge = document.getElementById('admin-request-count');
+        if (badge) {
+            badge.textContent = `${adminPendingCount} PENDING`;
+            badge.classList.toggle('has-pending', adminPendingCount > 0);
+        }
+        syncSettingsNavBadges();
+    }
+
+    function updateIncomingBadge(count) {
+        incomingInviteCount = Math.max(0, Number(count) || 0);
+        const badge = document.getElementById('incoming-invite-count');
+        if (badge) {
+            badge.textContent = `${incomingInviteCount}件`;
+            badge.hidden = incomingInviteCount === 0;
+        }
+        syncSettingsNavBadges();
+    }
+
+    function renderIncomingInvitations(payload) {
+        const section = document.getElementById('incoming-invitations-section');
+        const list = document.getElementById('incoming-invitations-list');
+        const invitations = Array.isArray(payload?.invitations) ? payload.invitations : [];
+        updateIncomingBadge(invitations.length);
+        if (!section || !list) return;
+        section.hidden = invitations.length === 0;
+        list.innerHTML = invitations.map(invitation => {
+            const inviterName = invitation.invited_by?.name || invitation.invited_by?.email || 'オーナー';
+            const inviterEmail = invitation.invited_by?.email && invitation.invited_by?.email !== inviterName
+                ? `（${invitation.invited_by.email}）`
+                : '';
+            return `
+                <div class="access-item access-item-incoming">
+                    <div class="access-item-main">
+                        <div class="access-item-name">${esc(invitation.household_name || '家計簿')}<span class="access-role">招待</span></div>
+                        <div class="access-item-meta">${esc(inviterName)}${esc(inviterEmail)} からの招待 · 参加すると記録を共有します</div>
+                    </div>
+                    <div class="access-item-actions">
+                        <button class="btn btn-primary" type="button" data-accept-invitation="${esc(invitation.id)}" data-invite-household-name="${esc(invitation.household_name || '家計簿')}">参加する</button>
+                        <button class="btn btn-secondary" type="button" data-decline-invitation="${esc(invitation.id)}" data-invite-household-name="${esc(invitation.household_name || '家計簿')}">辞退</button>
+                    </div>
+                </div>`;
+        }).join('');
+    }
+
+    async function loadIncomingInvitations({ announce = false } = {}) {
+        const user = window.KakeiboAuth?.getUser?.();
+        if (!user) {
+            renderIncomingInvitations({ invitations: [] });
+            return;
+        }
+        try {
+            const payload = await window.KakeiboShared.requestJson('/household/invitations/incoming');
+            renderIncomingInvitations(payload);
+            if (announce && payload.count > 0) {
+                notify(`家計簿への招待が${payload.count}件届いています（設定から参加できます）`, '🔔');
+            }
+        } catch (error) {
+            console.error('届いている招待を確認できませんでした。', error);
         }
     }
 
@@ -66,7 +126,7 @@
             <div class="access-item">
                 <div class="access-item-main">
                     <div class="access-item-name">${esc(invitation.email)}<span class="access-role">INVITED</span></div>
-                    <div class="access-item-meta">初回ログイン・管理者承認待ち</div>
+                    <div class="access-item-meta">相手の参加承認待ち（未登録の方は管理者承認後に表示）</div>
                 </div>
                 ${isOwner ? `<div class="access-item-actions"><button class="btn btn-secondary" type="button" data-cancel-invitation="${esc(invitation.id)}">招待取消</button></div>` : ''}
             </div>`).join('');
@@ -79,19 +139,25 @@
         const selector = document.getElementById('household-selector');
         const badge = document.getElementById('household-role-badge');
         const inviteForm = document.getElementById('household-invite-form');
+        const leaveSection = document.getElementById('household-leave-section');
+        const households = Array.isArray(user.households) ? user.households : [];
         if (selector) {
-            selector.innerHTML = (user.households || []).map(household =>
+            selector.innerHTML = households.map(household =>
                 `<option value="${esc(household.id)}" ${household.id === user.household?.id ? 'selected' : ''}>${esc(household.name)}${household.role === 'owner' ? '（オーナー）' : ''}</option>`
             ).join('');
         }
         if (badge) badge.textContent = user.household?.role === 'owner' ? 'OWNER' : 'MEMBER';
         if (inviteForm) inviteForm.hidden = user.household?.role !== 'owner';
-        try {
-            renderMembers(await window.KakeiboShared.requestJson('/household/members'));
-        } catch (error) {
-            const container = document.getElementById('household-members-list');
-            if (container) container.innerHTML = empty(error instanceof Error ? error.message : 'メンバーを読み込めませんでした。');
-        }
+        if (leaveSection) leaveSection.hidden = !(user.household?.role !== 'owner' && households.length > 1);
+        await Promise.all([
+            loadIncomingInvitations(),
+            window.KakeiboShared.requestJson('/household/members')
+                .then(renderMembers)
+                .catch(error => {
+                    const container = document.getElementById('household-members-list');
+                    if (container) container.innerHTML = empty(error instanceof Error ? error.message : 'メンバーを読み込めませんでした。');
+                })
+        ]);
     }
 
     function renderRequests(requestPayload) {
@@ -208,9 +274,79 @@
                 });
                 input.value = '';
                 await loadHousehold();
-                notify('家計簿への招待を登録しました', '✉️');
+                notify('招待を登録しました。相手が「参加する」を押すと共有されます', '✉️');
             } catch (error) {
                 notify(error instanceof Error ? error.message : '招待を登録できませんでした', '⚠️');
+            } finally {
+                button.disabled = false;
+            }
+        });
+        document.getElementById('incoming-invitations-list')?.addEventListener('click', async event => {
+            const acceptButton = event.target.closest('[data-accept-invitation]');
+            const declineButton = event.target.closest('[data-decline-invitation]');
+            const button = acceptButton || declineButton;
+            if (!button) return;
+            const invitationId = acceptButton?.dataset.acceptInvitation || declineButton?.dataset.declineInvitation;
+            const householdName = button.dataset.inviteHouseholdName || '家計簿';
+            if (declineButton) {
+                const confirmed = await confirmAction({
+                    title: `「${householdName}」への招待を辞退しますか？`,
+                    message: '辞退するとこの招待は消えます。あとから参加したい場合は、オーナーにもう一度招待してもらってください。',
+                    confirmLabel: '辞退する',
+                    danger: true
+                });
+                if (!confirmed) return;
+            }
+            const actionButtons = button.closest('.access-item-actions')?.querySelectorAll('button') || [button];
+            actionButtons.forEach(item => { item.disabled = true; });
+            try {
+                if (acceptButton) {
+                    const result = await window.KakeiboShared.requestJson(`/household/invitations/${encodeURIComponent(invitationId)}/accept`, { method: 'POST' });
+                    const joinedId = result?.household?.id || '';
+                    const joinedName = result?.household?.name || householdName;
+                    if (joinedId && window.KakeiboAuth?.selectHousehold) {
+                        await window.KakeiboAuth.selectHousehold(joinedId);
+                    } else {
+                        await loadHousehold();
+                    }
+                    notify(`「${joinedName}」に参加しました`);
+                } else {
+                    await window.KakeiboShared.requestJson(`/household/invitations/${encodeURIComponent(invitationId)}/decline`, { method: 'POST' });
+                    await loadIncomingInvitations();
+                    notify(`「${householdName}」への招待を辞退しました`);
+                }
+            } catch (error) {
+                notify(error instanceof Error ? error.message : '招待の操作を完了できませんでした', '⚠️');
+            } finally {
+                actionButtons.forEach(item => { item.disabled = false; });
+            }
+        });
+        document.getElementById('btn-leave-household')?.addEventListener('click', async event => {
+            const button = event.currentTarget;
+            const user = window.KakeiboAuth?.getUser?.();
+            const householdName = user?.household?.name || 'この家計簿';
+            const leftId = user?.household?.id || '';
+            const confirmed = await confirmAction({
+                title: `「${householdName}」から抜けますか？`,
+                message: '抜けると、この家計簿の記録やレシート画像を見られなくなります。もう一度参加するにはオーナーからの再招待が必要です。',
+                confirmLabel: '家計簿から抜ける',
+                danger: true
+            });
+            if (!confirmed) return;
+            button.disabled = true;
+            try {
+                const result = await window.KakeiboShared.requestJson('/household/leave', { method: 'POST' });
+                if (typeof window.discardPendingDeviceSave === 'function') window.discardPendingDeviceSave();
+                if (leftId) window.KakeiboLocalStore?.remove?.(leftId);
+                const fallbackId = result?.fallback_household_id || '';
+                if (window.KakeiboAuth?.selectHousehold) {
+                    await window.KakeiboAuth.selectHousehold(fallbackId);
+                } else {
+                    await loadHousehold();
+                }
+                notify(`「${householdName}」から抜けました`);
+            } catch (error) {
+                notify(error instanceof Error ? error.message : '家計簿から抜けられませんでした', '⚠️');
             } finally {
                 button.disabled = false;
             }
@@ -258,19 +394,25 @@
         });
     }
 
-    window.KakeiboAccess = { load, loadAdmin };
+    window.KakeiboAccess = { load, loadAdmin, loadIncomingInvitations };
     document.addEventListener('DOMContentLoaded', initialize);
     window.addEventListener('kakeibo:authenticated', () => {
         adminUsersLoadedAt = 0;
         loadAdminRequests({ announce: true });
+        loadIncomingInvitations({ announce: true });
     });
     window.addEventListener('kakeibo:household-changed', () => {
         if (typeof window.clearInMemoryData === 'function') window.clearInMemoryData();
         if (typeof window.loadSharedData === 'function') window.loadSharedData({ force: true });
         load();
     });
-    window.addEventListener('kakeibo:signed-out', () => {
+    const resetAccessState = () => {
         adminUsersLoadedAt = 0;
         updateAdminBadge(0);
-    });
+        renderIncomingInvitations({ invitations: [] });
+        const leaveSection = document.getElementById('household-leave-section');
+        if (leaveSection) leaveSection.hidden = true;
+    };
+    window.addEventListener('kakeibo:signed-out', resetAccessState);
+    window.addEventListener('kakeibo:access-lost', resetAccessState);
 })();
